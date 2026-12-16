@@ -1,0 +1,67 @@
+// XRS Sync - minimap at 60 fps (single workgroup). Estimates the rotation (around the map centre) and
+// translation of the minimap between N and N+1: best coarse candidate from vg_sync_mmc, then 4
+// Gauss-Newton steps over 1152 points. Result in EXT[24..27] (angle, tx, ty, valid tag).
+// In: prev/cur frames, EXT, UI, coarse errors. Out: EXT[24..27].
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(binding = 0) uniform sampler samp;
+layout(binding = 1) uniform texture2D prevt;   // previous frame (N)
+layout(binding = 2) uniform texture2D curt;   // current frame (N+1)
+layout(std430, binding = 3) buffer EXTB { uint e[]; } ext;
+layout(std430, binding = 4) readonly buffer UIB { uint w[]; } ui;
+layout(std430, binding = 5) readonly buffer ERRB { float er[]; } eb;   // coarse search errors (vg_sync_mmc)
+const vec2 OS = vec2(OUT_W, OUT_H);
+// Minimap rectangle on the 4K frame and its centre.
+const vec2 R0 = vec2(OPX(84), OPX(1772)), R1 = vec2(OPX(648), OPX(2078)), RC = 0.5 * (R0 + R1);
+shared float sh[64 * 9];
+shared vec3 sb[64];
+float L(texture2D t, vec2 p) { return dot(textureLod(sampler2D(t, samp), (p + 0.5) / OS, 0.0).rgb, vec3(0.299, 0.587, 0.114)); }
+vec2 pt(int i) { return R0 + (vec2(float(i % 48), float(i / 48)) + 0.5) * (R1 - R0) / vec2(48.0, 24.0); }
+// Rotate by th around RC, then translate by t.
+vec2 Wp(vec2 p, float th, vec2 t) { vec2 d = p - RC; float c = cos(th), s = sin(th); return vec2(c * d.x - s * d.y, s * d.x + c * d.y) + RC + t; }
+void main() {
+	if (gl_WorkGroupID.x + gl_WorkGroupID.y != 0u || pc.EW == 0x7fffffff) return;
+	if (ui.w[408] == 0u || ui.w[407] != 4u) return;
+	uint li = gl_LocalInvocationID.x + 8u * gl_LocalInvocationID.y;
+	// Pick the smallest of the 289 coarse errors.
+	vec3 best = vec3(1e9, 0.0, 0.0);
+	for (uint c = li; c < 289u; c += 64u) { float e = eb.er[c]; if (e < best.x) best = vec3(e, vec2(float(int(c % 17u) - 8), float(int(c / 17u) - 8)) * PXS(4.0)); }
+	sb[li] = best; barrier();
+	for (uint s = 32u; s > 0u; s >>= 1) { if (li < s && sb[li + s].x < sb[li].x) sb[li] = sb[li + s]; barrier(); }
+	vec2 t = sb[0].yz; float th = 0.0; float e0 = 0.0, e1 = 0.0;
+	for (int it = 0; it < 5; it++) {   // 4 steps; the last round only accumulates
+		// Accumulate the normal equations (upper triangle of the 3x3 matrix + right-hand side).
+		float a[9]; for (int j = 0; j < 9; j++) a[j] = 0.0;
+		for (int i = int(li); i < 1152; i += 64) {
+			vec2 p = pt(i), q = Wp(p, th, t); float A = L(prevt, p), B = L(curt, q);
+			float bx = 0.5 * (L(curt, q + vec2(1.0, 0.0)) - L(curt, q - vec2(1.0, 0.0))), by = 0.5 * (L(curt, q + vec2(0.0, 1.0)) - L(curt, q - vec2(0.0, 1.0)));
+			vec2 d = p - RC; float c = cos(th), s = sin(th);
+			vec3 J = vec3(bx * (-s * d.x - c * d.y) + by * (c * d.x - s * d.y), bx, by); float r = A - B;
+			a[0] += J.x * J.x; a[1] += J.x * J.y; a[2] += J.x * J.z; a[3] += J.y * J.y; a[4] += J.y * J.z; a[5] += J.z * J.z;
+			a[6] += J.x * r; a[7] += J.y * r; a[8] += J.z * r;
+		}
+		for (int j = 0; j < 9; j++) sh[j * 64 + int(li)] = a[j];
+		barrier();
+		for (uint s = 32u; s > 0u; s >>= 1) { if (li < s) for (int j = 0; j < 9; j++) sh[j * 64 + int(li)] += sh[j * 64 + int(li + s)]; barrier(); }
+		mat3 H = mat3(sh[0] + 1e-3, sh[64], sh[128], sh[64], sh[192] + 1e-6, sh[256], sh[128], sh[256], sh[320] + 1e-6);
+		vec3 g = vec3(sh[384], sh[448], sh[512]);
+		if (it == 4) break;
+		vec3 dp = inverse(H) * g;
+		if (!(abs(dp.x) < 0.1 && abs(dp.y) < PXS(16.0) && abs(dp.z) < PXS(16.0))) break;
+		th += dp.x; t += dp.yz;
+		barrier();
+	}
+	// Accept only if the fit explains the map clearly better than "no motion".
+	float ef = 0.0, ez = 0.0;
+	for (int i = int(li) * 4; i < 1152; i += 256) { vec2 p = pt(i); float A = L(prevt, p); ef += abs(L(curt, Wp(p, th, t)) - A); ez += abs(L(curt, p) - A); }
+	barrier(); sh[li] = ef; sh[64 + li] = ez; barrier();
+	for (uint s = 32u; s > 0u; s >>= 1) { if (li < s) { sh[li] += sh[li + s]; sh[64 + li] += sh[64 + li + s]; } barrier(); }
+	if (li == 0u) {
+		ef = sh[0]; ez = sh[64];
+		bool ok = ef < 0.8 * ez && abs(th) < 0.08 && all(lessThan(abs(t), vec2(PXS(40.0))));
+		ext.e[24] = floatBitsToUint(th); ext.e[25] = floatBitsToUint(t.x); ext.e[26] = floatBitsToUint(t.y); ext.e[27] = ok ? 0x4D4D4150u : 0u;
+	}
+}

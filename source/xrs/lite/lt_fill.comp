@@ -1,0 +1,94 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "lt_common.glsl"
+// XRS Lite B2 (bench lt_fill): Q grid: holes (crack: nearest neighbour; disocclusion: camera vector), visible side (depth,
+// vector, colour), still = only N+1, border, and the car-light gain (the shadow moves with the car; texture with the ground).
+// "longe" (screen-fixed light, port of vg_sync_lap levels 1 and 3) chosen live: EXT[112] bit 0 (tune lite_longe).
+// Outputs: DM (rgba16f Q: v.xy in Q px, N+1 weight, light gain) and ZQ (r32f: |depth|, negative = moves on its own -> blur).
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler samp;
+layout(binding = 1) uniform texture2D dpt;
+layout(std430, binding = 2) readonly buffer ZB { uint z[]; } zbf;
+layout(binding = 3) uniform texture2D vmt;
+layout(binding = 4, rgba16f) uniform writeonly image2D dm;   // (v.xy, N+1 weight, gain)
+layout(binding = 5) uniform texture2D vnt;
+layout(binding = 6) uniform texture2D ct;
+layout(binding = 7) uniform texture2D nq;
+layout(binding = 8) uniform texture2D n1q;
+layout(binding = 9) uniform texture2D mvt;
+layout(binding = 10) uniform texture2D lwt;
+layout(binding = 11) uniform texture2D tlt;
+layout(binding = 12) uniform texture2D sdt;
+layout(binding = 13, r32f) uniform writeonly image2D zqo;
+layout(std430, binding = 14) readonly buffer EXTB { uint e[]; } ext;
+layout(std430, binding = 15) readonly buffer UIB { uint w[]; } ui;
+vec2 RS, MVS; float MV2Q;
+float zq(ivec2 q) { q = clamp(q, ivec2(0), QS - 1); uint u = zbf.z[q.y * QS.x + q.x]; return u == 0u ? -1.0 : uintBitsToFloat(u & ~1u); }
+vec2 uvq(vec2 c) { return c / vec2(QS); }
+void main() {
+	ivec2 q = ivec2(gl_GlobalInvocationID.xy); if (q.x >= QS.x || q.y >= QS.y) return;
+	LT_GATE(ui);
+	RS = LT_RS(ext); MVS = vec2(textureSize(dpt, 0)); MV2Q = LT_MV2Q;
+	float z = zq(q); vec2 v = texelFetch(vmt, q, 0).xy;
+	if (z < 0.0) {
+		float bn = -1.0; ivec2 qn = q; int c = 0;
+		for (int j = 0; j < 9; j++) { ivec2 r = q + ivec2(j % 3 - 1, j / 3 - 1); float t = zq(r); if (t >= 0.0) { c++; if (t > bn) { bn = t; qn = r; } } }
+		if (c >= 5) { z = bn; v = texelFetch(vmt, qn, 0).xy; }
+		else { v = texelFetch(ct, q, 0).xy; float bf = 9.0;          // desoclusao: camera; profundidade do fundo por perto
+			for (int j = 0; j < 8; j++) { float t = zq(q + ivec2(round(vec2(cos(float(j) * 0.785398), sin(float(j) * 0.785398)) * 12.0))); if (t >= 0.0) bf = min(bf, t); }
+			z = bf < 8.0 ? bf : 0.0; }
+	}
+	vec2 c = vec2(q) + 0.5, pa = c + 0.5 * v, pb = c - 0.5 * v; float tol = 4.0 + 0.25 * length(v);
+	float zb = textureLod(sampler2D(dpt, samp), pb / vec2(QS) * RS / MVS, 0.0).x;
+	vec2 vb = texelFetch(mvt, ivec2(clamp(pb, vec2(0), vec2(QS) - 1.0) * RS / vec2(QS)), 0).xy * MV2Q;
+	bool ob = zb > z * 1.05 + 1e-4 || length(vb - v) > tol;
+	ivec2 ia = clamp(ivec2(pa), ivec2(0), QS - 1); uint ua = zbf.z[NQP + ia.y * QS.x + ia.x]; float za = uintBitsToFloat(ua & ~1u);
+	vec2 va = texelFetch(vnt, ia, 0).xy;
+	bool oa = za > z * 1.05 + 1e-4 || (ua != 0u && length(va - v) > tol);
+	vec3 A = textureLod(sampler2D(nq, samp), uvq(pa), 0.0).rgb, B = textureLod(sampler2D(n1q, samp), uvq(pb), 0.0).rgb;
+	float wb = (oa && !ob) ? 1.0 : ((ob && !oa) ? 0.0 : 0.5);
+	float dab = abs(A.r - B.r) + abs(A.g - B.g) + abs(A.b - B.b);
+	if (dab > 0.15) wb = !ob ? 1.0 : (!oa ? 0.0 : wb);
+	bool fa = any(lessThan(pa, vec2(0))) || any(greaterThan(pa, vec2(QS) - 1.0)), fb = any(lessThan(pb, vec2(0))) || any(greaterThan(pb, vec2(QS) - 1.0));
+	if (fa && !fb && !ob) wb = 1.0; if (fb && !fa && !oa) wb = 0.0;
+	if (length(v) < 0.35) wb = 1.0;
+	// luz do carro
+	float g = 1.0; vec2 s = texelFetch(sdt, q / 8, 0).xy;
+	if (s.x >= 0.0) { vec4 T = texelFetch(tlt, ivec2(s), 0); float dd = length((s - vec2(q / 8)) * 8.0);
+		vec2 cv = texelFetch(ct, q, 0).xy; bool chao = float(q.y) > s.y * 8.0 + 4.0 && length(v - cv) < 3.0 && length(texelFetch(mvt, ivec2((vec2(q) + 0.5) * RS / vec2(QS)), 0).xy * MV2Q - cv) < 2.0;
+		float wv = clamp((120.0 - dd) / 40.0, 0.0, 1.0) * (chao ? 1.0 : 0.0);
+		if (wv > 0.0) { vec2 vc = T.xy;
+			vec4 LA = textureLod(sampler2D(lwt, samp), uvq(c + 0.5 * vc), 0.0), LB = textureLod(sampler2D(lwt, samp), uvq(c - 0.5 * vc), 0.0);
+			vec4 LC = textureLod(sampler2D(lwt, samp), uvq(pa), 0.0), LD = textureLod(sampler2D(lwt, samp), uvq(pb), 0.0);
+			if (min(min(LA.z, LB.z), min(LC.z, LD.z)) < 0.25) wv = 0.0;          // pouco chao na media: nao mexe
+			float tN = LA.x / max(LA.z, 1e-3), tN1 = LB.y / max(LB.z, 1e-3), bN = LC.x / max(LC.z, 1e-3), bN1 = LD.y / max(LD.z, 1e-3);
+			float gg = clamp((0.5 * (tN + tN1) + 0.02) / (0.5 * (bN + bN1) + 0.02), 0.35, 2.5);
+			g = 1.0 + wv * clamp((abs(gg - 1.0) - 0.04) / 0.08, 0.0, 1.0) * (gg - 1.0); } }
+	if ((ext.e[112] & 1u) != 0u) {	// luz parada na tela sobre chao que anda (porte do vg_sync_lap, longe 1 e 3): no lugar a luz larga e a mesma em N e N+1,
+		// o conteudo trazido pelo vetor vem de outra luz e as duas fontes discordam -> media N/N+1 no lugar
+		float lgt = 0.0; bool den = all(greaterThanEqual(pa, vec2(0))) && all(lessThan(pa, vec2(QS))) && all(greaterThanEqual(pb, vec2(0))) && all(lessThan(pb, vec2(QS)));
+		if (dot(v, v) > 2.25 && den) {
+			vec4 LH = textureLod(sampler2D(lwt, samp), uvq(c), 0.0);
+			if (LH.z > 0.2) { vec2 lh = LH.xy / LH.z; float av = 0.5 * (lh.x + lh.y);
+				float ag = clamp(1.0 - (abs(lh.x - lh.y) / (av + 0.02) - 0.06) / 0.04, 0.0, 1.0);
+				if (ag < 1.0 && dot(v, v) > 64.0) {   // longe 3: mesma luz quase no lugar (+-12 px), so com chao rapido
+					vec2 lo = lh, hi = lh;
+					for (int k = 0; k < 4; k++) { vec2 o = vec2(k == 0 ? 12.0 : k == 1 ? -12.0 : 0.0, k == 2 ? 12.0 : k == 3 ? -12.0 : 0.0);
+						vec4 L4 = textureLod(sampler2D(lwt, samp), uvq(c + o), 0.0); vec2 l4 = L4.xy / max(L4.z, 1e-3); lo = min(lo, l4); hi = max(hi, l4); }
+					float dn = max(max(lh.y - hi.x, lo.x - lh.y), max(lh.x - hi.y, lo.y - lh.x));
+					float ag2 = clamp(1.0 - (max(dn, 0.0) / (av + 0.02) - 0.06) / 0.04, 0.0, 1.0);
+					uint u0 = zbf.z[NQP + q.y * QS.x + q.x]; float z1 = textureLod(sampler2D(dpt, samp), c / vec2(QS) * RS / MVS, 0.0).x, z0 = uintBitsToFloat(u0 & ~1u);
+					if (ag2 > ag && u0 != 0u && z1 > 1e-5) ag = max(ag, ag2 * clamp(1.0 - (abs(z1 - z0) / z1 - 0.03) / 0.03, 0.0, 1.0)); }
+				if (ag > 0.0) {
+					vec4 LA = textureLod(sampler2D(lwt, samp), uvq(pa), 0.0), LB = textureLod(sampler2D(lwt, samp), uvq(pb), 0.0);
+					if (min(LA.z, LB.z) > 0.2) { float e0 = LA.x / LA.z, e1 = LB.y / LB.z;
+						lgt = ag * clamp((abs(log((av + 0.02) / (e1 + 0.02))) - 0.04) / 0.06, 0.0, 1.0) * clamp((abs(e1 - e0) / (0.5 * (e1 + e0) + 0.02) - 0.08) / 0.08, 0.0, 1.0);
+						if (lgt > 0.0) { float zi = textureLod(sampler2D(dpt, samp), c / vec2(QS) * RS / MVS, 0.0).x, zA = textureLod(sampler2D(dpt, samp), pa / vec2(QS) * RS / MVS, 0.0).x;
+							lgt *= zi > 1e-5 ? clamp(1.0 - (abs(zA - zi) / zi - 0.08) / 0.08, 0.0, 1.0) * clamp(1.0 - (abs(zb - zi) / zi - 0.08) / 0.08, 0.0, 1.0) : 0.0; } } } } }
+		if (lgt > 0.0) { v *= 1.0 - lgt; wb = mix(wb, 0.5, lgt); g = mix(g, 1.0, lgt); }
+	}
+	vec2 cq = texelFetch(ct, q, 0).xy; bool mexe = length(v - cq) > max(3.0, 0.5 * length(cq)) && length(v) > 3.0;   // anda sozinho (como o mbl: relativo a camera)
+	imageStore(dm, q, vec4(v, wb, g)); imageStore(zqo, q, vec4(mexe ? -max(z, 1e-6) : z));
+}

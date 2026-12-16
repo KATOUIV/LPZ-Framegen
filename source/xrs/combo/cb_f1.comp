@@ -1,0 +1,74 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// LPZ 2.x COMBO (TEST78) - morfologia da mascara num passe so (era cb_m ST1+ST2, 4 passes): blocos de 16x16 com borda de 11 em
+// memoria compartilhada, cada etapa separavel com a borda da imagem repetida igual ao cv2 (BORDER_REPLICATE, imagem intermediaria).
+// Entrada M0 (cb_a) + hud (cb_in). Saida P r8 = bits: 0 pe (abre 5x5 + dilata 15x15), 1 par (fecha 5x5), 2 fant (abre 3x3 + dilata 5x5),
+// 3 anda (dilata 7x7), 4 hud (dilata 9x9), 5 parado (soma 5x5 de |N-N1| < 50, erode 5x5). Ref.: combo_spec2.py.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0) uniform texture2D tM;
+layout(binding = 1) uniform texture2D tH;
+layout(binding = 2, r8) uniform writeonly image2D oP;
+layout(binding = 3, r8) uniform restrict image2D oHold;   // (TEST80) quadros que a personagem ainda segura (persistente, 0..255 / 255)
+layout(std430, binding = 4) readonly buffer EXTB { uint e[]; } ext;   // e[106]: bit 1 = 'parado' (est) ligado; bits 8..15 = quadros do seguro da personagem
+const ivec2 Q = ivec2(960, 540);
+const int T = 16, R = 15, S = T + 2 * R;   // (RC10) R 11 -> 15: room for the head margin
+shared uint s0[S * S], s1[S * S];
+ivec2 O;
+int ix(ivec2 g) { ivec2 l = clamp(clamp(g, ivec2(0), Q - 1) - O, ivec2(0), ivec2(S - 1)); return l.y * S + l.x; }
+#define STAGE(SRC, DST, E, BODY) \
+	for (int i = int(gl_LocalInvocationIndex); i < S * S; i += 256) { ivec2 g = O + ivec2(i % S, i / S); BODY } \
+	barrier();
+void main() {
+	O = ivec2(gl_WorkGroupID.xy) * T - R;
+	for (int i = int(gl_LocalInvocationIndex); i < S * S; i += 256) {
+		ivec2 g = clamp(O + ivec2(i % S, i / S), ivec2(0), Q - 1);
+		vec4 m = texelFetch(tM, g, 0); float hu = texelFetch(tH, g, 0).r;
+		uint fa = (m.a > 0.5 && m.a < 1.5) || m.a > 2.5 ? 1u : 0u, mv = m.a > 1.5 ? 1u : 0u;
+		s0[i] = (m.r > 0.5 ? 1u : 0u) | (m.g > 0.5 ? 2u : 0u) | (fa << 2) | (mv << 3) | (hu > 0.5 ? 16u : 0u) | (uint(m.b + 0.5) << 16);
+	}
+	barrier();
+	// ST1 (horizontal, depois vertical): pe erode r2, par dilata r2, soma r2 do |N-N1|, fant erode r1, anda dilata r3, hud dilata r4
+	for (int dir = 0; dir < 2; dir++) {
+		ivec2 E = dir == 0 ? ivec2(1, 0) : ivec2(0, 1);
+		for (int i = int(gl_LocalInvocationIndex); i < S * S; i += 256) { ivec2 g = O + ivec2(i % S, i / S);
+			uint pe = 1u, par = 0u, ds = 0u, fa = 1u, mv = 0u, hu = 0u;
+			for (int k = -4; k <= 4; k++) { uint v = dir == 0 ? s0[ix(g + k * E)] : s1[ix(g + k * E)]; int a = abs(k);
+				if (a <= 2) { pe &= v & 1u; par |= (v >> 1) & 1u; ds += v >> 16; }
+				if (a <= 1) fa &= (v >> 2) & 1u;
+				if (a <= 3) mv |= (v >> 3) & 1u;
+				hu |= (v >> 4) & 1u; }
+			uint o = pe | (par << 1) | (fa << 2) | (mv << 3) | (hu << 4) | (ds << 16);
+			if (dir == 0) s1[i] = o; else s0[i] = o; }
+		barrier();
+	}
+	// ST2: pe dilata r9, par erode r2, parado = erode r2 de (soma 5x5 < 49,5), fant dilata r3
+	for (int dir = 0; dir < 2; dir++) {
+		ivec2 E = dir == 0 ? ivec2(1, 0) : ivec2(0, 1);
+		for (int i = int(gl_LocalInvocationIndex); i < S * S; i += 256) { ivec2 g = O + ivec2(i % S, i / S);
+			uint c = dir == 0 ? s0[i] : s1[i];
+			uint pe = 0u, par = 1u, es = 1u, fa = 0u;
+			int up = dir == 1 && (ext.e[221] >> 24) == 0xC0u ? 15 : 9;   // (RC10) new mask: the character reaches 15 px (60 at 4K) above the body: the head stays in
+			for (int k = -9; k <= up; k++) { uint v = dir == 0 ? s0[ix(g + k * E)] : s1[ix(g + k * E)]; int a = abs(k);
+				pe |= v & 1u; if (k > 9) continue;
+				if (a <= 2) { par &= (v >> 1) & 1u; es &= dir == 0 ? ((v >> 16) <= 49u ? 1u : 0u) : (v >> 5) & 1u; }
+				if (a <= 3) fa |= (v >> 2) & 1u; }
+			uint o = pe | (par << 1) | (fa << 2) | (c & 24u) | (es << 5);
+			if (dir == 0) s1[i] = o; else s0[i] = o; }
+		barrier();
+	}
+	ivec2 l = ivec2(gl_LocalInvocationID.xy) + R, g = O + l;
+	if (all(lessThan(g, Q))) {
+		uint v = s0[l.y * S + l.x] & 63u, fl = ext.e[106], hn = (fl >> 8) & 255u;
+		if ((fl & 2u) == 0u) v &= ~32u;   // (TEST80) sem 'parado pela cor -> XRS': com a camera parada o chao e as sombras ficam no Lossless
+		if (hn > 0u) {                    // (TEST80) seguro: a personagem vista ha menos de hn quadros continua personagem (nao pisca liga/desliga)
+			uint h = min(uint(imageLoad(oHold, g).r * 255.0 + 0.5), hn);
+			h = (v & 1u) != 0u ? hn : (h > 0u ? h - 1u : 0u);
+			imageStore(oHold, g, vec4(float(h) / 255.0)); if (h > 0u) v |= 1u; }
+		// (RC9) combo_m (EXT[221] with tag 0xC0 in bits 24..31): which parts of the mask may take XRS. 1 character, 2 own car body,
+		// 4 ghost fix, 8 "still by colour", 16 HUD, 32 own car with its ground band (old). Without bit 32 the own car is not dilated in
+		// cb_f2 (it goes out as bit 0: w = 1 only on the body pixels). No tag: the old mask.
+		{ uint cm = ext.e[221]; if ((cm >> 24) == 0xC0u) {
+			uint k = 8u | ((cm & 1u) != 0u ? 1u : 0u) | ((cm & 2u) != 0u ? 2u : 0u) | ((cm & 4u) != 0u ? 4u : 0u) | ((cm & 8u) != 0u ? 32u : 0u) | ((cm & 16u) != 0u ? 16u : 0u);
+			v &= k; if ((cm & 32u) == 0u && (v & 2u) != 0u) v = (v & ~2u) | 1u; } }
+		imageStore(oP, g, vec4(float(v) / 255.0)); }
+}

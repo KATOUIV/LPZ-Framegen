@@ -1,0 +1,24 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "lt_common.glsl"
+// XRS Lite D3 (bench lt_lw): wide light 120x68 (premultiplied): mean luminance of N and N+1 over the 8x8 block, without car pixels.
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D nq;
+layout(binding = 1) uniform texture2D n1q;
+layout(binding = 2) uniform texture2D mvt;
+layout(binding = 3) uniform texture2D ct;
+layout(binding = 4, rgba16f) uniform writeonly image2D lw;   // (lum N * w, lum N+1 * w, w)
+layout(std430, binding = 5) readonly buffer EXTB { uint e[]; } ext;
+layout(std430, binding = 6) readonly buffer UIB { uint w[]; } ui;
+void main() {
+	ivec2 t = ivec2(gl_GlobalInvocationID.xy); if (t.x >= 120 || t.y >= 68) return;
+	LT_GATE(ui);
+	vec2 RS = LT_RS(ext); float MV2Q = LT_MV2Q;
+	vec3 Y = vec3(0.299, 0.587, 0.114); float a = 0.0, b = 0.0, w = 0.0;
+	for (int j = 0; j < 16; j++) { ivec2 q = min(t * 8 + ivec2(j % 4, j / 4) * 2 + 1, QS - 1);
+		ivec2 p = ivec2((vec2(q) + 0.5) * RS / vec2(QS)); vec2 v = texelFetch(mvt, p, 0).xy * MV2Q, c = texelFetch(ct, q, 0).xy;
+		if (length(v - c) > 2.0) continue; a += dot(texelFetch(nq, q, 0).rgb, Y); b += dot(texelFetch(n1q, q, 0).rgb, Y); w += 1.0; }
+	imageStore(lw, t, vec4(a, b, w, 0) / 16.0);   // premultiplied: divided after the bilinear read
+}

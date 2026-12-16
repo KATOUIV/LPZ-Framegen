@@ -1,0 +1,155 @@
+// Applies the optical-flow interpolation inside the zone maps built by rg_fshz (car shadows and extra zones):
+// mid = (previous at p + v/2 + current at p - v/2) / 2, v = optical flow (120x68, one vector per 8x8 block of
+// the 960 grid). On a detected scene cut the generated frame becomes a copy of the current frame.
+// Inputs: previous/current frame, VQ, RGB, EXTB, optical flow, zone maps. Output: generated frame (in place).
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "rg_common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler samp;
+layout(binding = 1) uniform texture2D prevt;   // previous frame (N)
+layout(binding = 2) uniform texture2D curt;   // current frame (N+1)
+layout(binding = 3) uniform texture2D vq;   // VQ from rg_mov: (vector, depth, moving) of the current frame at 960x540
+layout(std430, binding = 4) readonly buffer RGB { uint r[]; } rg;
+layout(std430, binding = 5) readonly buffer EXTB { uint e[]; } ext;
+layout(binding = 6, rgba8) uniform image2D outi;
+// (RC9) player box (key prota): EXT[218] = x0 | y0 << 16, EXT[219] = x1 | y1 << 16 (output px), EXT[220] = tag 'PROT' (written by
+// the injector from the rigid detector's boxes, with a margin). Inside it every lens keeps the base XRS output.
+bool pbox(vec2 p) { return ext.e[220] == 0x50524F54u && p.x >= float(ext.e[218] & 0xffffu) && p.y >= float(ext.e[218] >> 16u) && p.x < float(ext.e[219] & 0xffffu) && p.y < float(ext.e[219] >> 16u); }
+layout(binding = 7) uniform itexture2D oft;
+layout(binding = 8) uniform texture2D zmt;   // zone map (rg_fshz)
+layout(binding = 9) uniform texture2D z2t;   // extra-zone coverage (rg_fshz)
+// Clean-frame reads. The counter/menu is drawn into the real frames before they reach this pass, so both
+// source frames carry UI pixels. EXTB keeps two slots (e[1010] & 1 = slot of the current frame):
+// e[1000 + 2v] what was drawn (1 counter, 2 panel), e[1001 + 2v] counter x origin, e[1012/1013 + 2v] panel box,
+// and a 2x2-pixel bit mask of the counter glyphs at e[1024 + v * 7424]. A masked pixel is read from the other
+// frame when it is clean there, else from clean neighbours; panel pixels use the nearest point outside the box.
+uint pv_sc() { return ext.e[1010] & 1u; }
+uvec4 pv_box(uint v) { uint a = ext.e[1012u + 2u * v], c = ext.e[1013u + 2u * v]; return uvec4(a & 0xffffu, a >> 16u, c & 0xffffu, c >> 16u); }   // panel box (x0, y0, x1, y1), written by hb2_cmclr
+// True when pixel o of slot v is covered by the UI.
+bool pv_mk(uint v, ivec2 o) {
+	uint fl = ext.e[1000u + 2u * v];
+	if (fl == 0u) return false;
+	if ((fl & 2u) != 0u) { ivec4 b = ivec4(pv_box(v)); return o.x >= b.x && o.y >= b.y && o.x < b.z && o.y < b.w; }
+	ivec2 q = o - ivec2(int(ext.e[1001u + 2u * v]), 0);
+	if (q.x < 0 || q.y < 0 || q.x >= 1024 || q.y >= 928) return false;
+	uint i = uint((q.y >> 1) * 512 + (q.x >> 1));
+	return ((ext.e[1024u + v * 7424u + (i >> 5u)] >> (i & 31u)) & 1u) != 0u;
+}
+vec4 pv_raw(bool cur, ivec2 o) { o = clamp(o, ivec2(0), ivec2(OUT_W - 1, OUT_H - 1)); return cur ? texelFetch(curt, o, 0) : texelFetch(prevt, o, 0); }
+vec4 pv_fix(bool cur, ivec2 o) {
+	uint sc = pv_sc(), sx = cur ? sc : sc ^ 1u, so = cur ? sc ^ 1u : sc;
+	if (!pv_mk(sx, o)) return pv_raw(cur, o);
+	if ((ext.e[1000u + 2u * sx] & 2u) != 0u) {   // panel: nearest point outside the box
+		ivec4 b = ivec4(pv_box(sx));
+		int dl = o.x - b.x + 1, dr = b.z - o.x, dt = o.y - b.y + 1, db = b.w - o.y; int m = min(min(dl, dr), min(dt, db));
+		ivec2 q = m == dl ? ivec2(b.x - 1, o.y) : m == dr ? ivec2(b.z, o.y) : m == dt ? ivec2(o.x, b.y - 1) : ivec2(o.x, b.w);
+		return pv_raw(cur, q);
+	}
+	if (!pv_mk(so, o)) return pv_raw(!cur, o);
+	vec4 a = vec4(0.0); float n = 0.0; ivec2 q;   // average of the clean neighbours 8 px away
+	q = o + ivec2(PXI(8), 0);  if (!pv_mk(sx, q)) { a += pv_raw(cur, q); n += 1.0; }
+	q = o - ivec2(PXI(8), 0);  if (!pv_mk(sx, q)) { a += pv_raw(cur, q); n += 1.0; }
+	q = o + ivec2(0, PXI(8));  if (!pv_mk(sx, q)) { a += pv_raw(cur, q); n += 1.0; }
+	q = o - ivec2(0, PXI(8));  if (!pv_mk(sx, q)) { a += pv_raw(cur, q); n += 1.0; }
+	return n > 0.0 ? a / n : pv_raw(cur, o);
+}
+bool pv_any() { return (ext.e[1000] | ext.e[1002]) != 0u; }
+vec4 PVF(ivec2 o, int l) { return pv_any() ? pv_fix(false, o) : texelFetch(prevt, o, l); }
+vec4 CVF(ivec2 o, int l) { return pv_any() ? pv_fix(true, o) : texelFetch(curt, o, l); }
+#ifndef PV_NOSAMP
+bool pv_in(vec2 px) {   // either slot's UI box, with a 4 px margin
+	for (uint v = 0u; v < 2u; v++) {
+		uint fl = ext.e[1000u + 2u * v];
+		if ((fl & 2u) != 0u) { vec4 b = vec4(pv_box(v)); if (px.x > b.x - PXS(4.0) && px.y > b.y - PXS(4.0) && px.x < b.z + PXS(4.0) && px.y < b.w + PXS(4.0)) return true; }
+		if ((fl & 1u) != 0u) { float x0 = float(ext.e[1001u + 2u * v]); if (px.x > x0 - PXS(4.0) && px.x < x0 + PXS(1028.0) && px.y < PXS(932.0)) return true; }
+	}
+	return false;
+}
+vec4 pv_bil(bool cur, vec2 px) { return pv_fix(cur, ivec2(floor(px))); }   // near the UI: nearest pixel, single fetch
+vec4 PVL(vec2 uv, float l) { vec2 px = uv * vec2(OUT_W, OUT_H); return pv_in(px) ? pv_bil(false, px) : textureLod(sampler2D(prevt, samp), uv, l); }
+vec4 CVL(vec2 uv, float l) { vec2 px = uv * vec2(OUT_W, OUT_H); return pv_in(px) ? pv_bil(true, px) : textureLod(sampler2D(curt, samp), uv, l); }
+#define s4p(o) PVL(((o) + 0.5) / OS, 0.0).rgb
+#define s4q(o) CVL(((o) + 0.5) / OS, 0.0).rgb
+#define box4p(q) (0.25 * (PVL(((q) + vec2(-PXS(3.0), -PXS(3.0))) / OS, 0.0).rgb + PVL(((q) + vec2(PXS(3.0), -PXS(3.0))) / OS, 0.0).rgb + PVL(((q) + vec2(-PXS(3.0), PXS(3.0))) / OS, 0.0).rgb + PVL(((q) + vec2(PXS(3.0), PXS(3.0))) / OS, 0.0).rgb))
+#define box4q(q) (0.25 * (CVL(((q) + vec2(-PXS(3.0), -PXS(3.0))) / OS, 0.0).rgb + CVL(((q) + vec2(PXS(3.0), -PXS(3.0))) / OS, 0.0).rgb + CVL(((q) + vec2(-PXS(3.0), PXS(3.0))) / OS, 0.0).rgb + CVL(((q) + vec2(PXS(3.0), PXS(3.0))) / OS, 0.0).rgb))
+#endif
+
+float z2c(ivec2 i) {   // 3x3 minimum around cell i (erosion)
+	float m = 9.0; for (int j = 0; j < 9; j++) m = min(m, texelFetch(z2t, clamp(i + ivec2(j % 3 - 1, j / 3 - 1), ivec2(0), ivec2(OQ16W - 1, OQ16H - 1)), 0).r); return m;
+}
+float z2m(vec2 u) {   // eroded coverage, bilinear, threshold 0.3
+	if (textureLod(sampler2D(z2t, samp), u / vec2(OQ16W * 4, OQ16H * 4), 0.0).r <= 0.3) return 0.0;   // raw coverage already below the threshold
+	vec2 g = u / 4.0 - 0.5; ivec2 i = ivec2(floor(g)); vec2 f = g - vec2(i);
+	float v = mix(mix(z2c(i), z2c(i + ivec2(1, 0)), f.x), mix(z2c(i + ivec2(0, 1)), z2c(i + ivec2(1, 1)), f.x), f.y);
+	return clamp((v - 0.3) / 0.4, 0.0, 1.0);
+}
+float rf(uint i) { return uintBitsToFloat(rg.r[i]); }
+vec3 C(vec2 q) { return CVL((q + 0.5) / OS, 0.0).rgb; }
+vec3 P(vec2 q) { return PVL((q + 0.5) / OS, 0.0).rgb; }
+vec3 ycc(vec3 c) { return 255.0 * vec3(dot(c, vec3(0.299, 0.587, 0.114)), 0.713 * (c.r - dot(c, vec3(0.299, 0.587, 0.114))), 0.564 * (c.b - dot(c, vec3(0.299, 0.587, 0.114)))); }
+vec2 ofv(vec2 u) {   // optical flow, bilinear between the 8x8 blocks
+	vec2 g = u / 8.0 - 0.5; ivec2 i = ivec2(floor(g)); vec2 f = g - vec2(i);
+	vec2 a = vec2(texelFetch(oft, clamp(i, ivec2(0), ivec2(OQ32W - 1, OQ32H - 1)), 0).xy), b = vec2(texelFetch(oft, clamp(i + ivec2(1, 0), ivec2(0), ivec2(OQ32W - 1, OQ32H - 1)), 0).xy);
+	vec2 c = vec2(texelFetch(oft, clamp(i + ivec2(0, 1), ivec2(0), ivec2(OQ32W - 1, OQ32H - 1)), 0).xy), d = vec2(texelFetch(oft, clamp(i + ivec2(1, 1), ivec2(0), ivec2(OQ32W - 1, OQ32H - 1)), 0).xy);
+	return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+vec3 FM(vec2 p, vec2 u) { vec2 h = 2.0 * ofv(u); return 0.5 * (P(p + h) + C(p - h)); }   // half vector, 960 grid -> 4K
+vec2 VG(vec2 u) { return texelFetch(vq, clamp(ivec2(u), ivec2(0), ivec2(QW - 1, QH - 1)), 0).xy; }
+bool box3(vec3 F, vec2 q, bool cur) {   // F within the 3x3 min/max (4 px step) with a small tolerance
+	vec3 mn = vec3(9.0), mx = vec3(-9.0);
+	for (int j = 0; j < 9; j++) { vec2 d = PXS(4.0) * vec2(j % 3 - 1, j / 3 - 1); vec3 c = cur ? C(q + d) : P(q + d); mn = min(mn, c); mx = max(mx, c); }
+	return all(greaterThanEqual(F, mn - 0.045)) && all(lessThanEqual(F, mx + 0.045));
+}
+// The flow result is plausible: it exists in either frame along the game vector, or in place in both
+bool gok(vec2 p, vec2 u) {
+	vec3 F = FM(p, u); vec2 hv = 2.0 * VG(u);
+	return box3(F, p - hv, true) || box3(F, p + hv, false) || (box3(F, p, false) && box3(F, p, true));
+}
+// (RC9) combo_hud (EXT[221] bit 64): fixed HUD zones in 4K px (top-left bars, top-right money/weapon, bottom-left minimap with
+// compass and edge icons, margin included) come from the XRS path; feathered 16 px. Everywhere else the flow result.
+float hudz(vec2 p) {
+	vec4 R[3] = vec4[](vec4(0.0, 0.0, 900.0, 260.0), vec4(2900.0, 0.0, 3840.0, 330.0), vec4(0.0, 1560.0, 900.0, 2160.0));
+	float z = 0.0;
+	for (int i = 0; i < 3; i++) { vec2 d = max(max(R[i].xy - p, p - R[i].zw), vec2(0.0)); z = max(z, 1.0 - smoothstep(0.0, 16.0, length(d))); }
+	return z;
+}
+float Zq(vec2 u) { return texelFetch(vq, clamp(ivec2(u), ivec2(0), ivec2(QW - 1, QH - 1)), 0).z; }
+void main() {
+	ivec2 ob = 2 * ivec2(gl_GlobalInvocationID.xy);
+	if (ob.x >= OUT_W || ob.y >= OUT_H) return;
+	bool on = ext.e[40] == 0x4C505A31u;
+	float K = on ? uintBitsToFloat(ext.e[48]) : 0.0, K2 = on ? uintBitsToFloat(ext.e[51]) : 0.0, KC = on ? uintBitsToFloat(ext.e[57]) : 0.0;   // flow mode, extra zones, scene-cut option
+	// Scene cut: copy the current frame
+	if (KC >= 0.5 && (float(rg.r[65520]) > 0.20 * float(OQ16W * OQ16H) || float(rg.r[65521]) > 0.14 * 1000.0 * float(OQ16W * OQ16H))) {
+		for (int j = 0; j < 4; j++) { ivec2 pi = ob + ivec2(j & 1, j >> 1); GSTORE(outi, pi, vec4(C(vec2(pi)), 1.0)); }
+		return;
+	}
+	if (K < 0.5 && K2 < 0.5) return;
+	// (RC9/RC10) fluxo 10 = FSR, same dynamics as the Lossless combo: the FSR frame is the base; XRS stays on the player region
+	// (combo_m bit 1: player box or near depth as cb_a, + 12 px (960 grid) head margin, 5 taps = ~16 px feather) times the
+	// vehicle ramp w = 1 - EXT[228] (0 = In vehicle: FSR everywhere), and in the fixed HUD zones (combo_hud).
+	if (K >= 9.5) {
+		float wv = 1.0 - clamp(uintBitsToFloat(ext.e[228]), 0.0, 1.0), keep = 0.0; uint cm = ext.e[221];
+		if (wv > 0.0 && ((cm >> 24) != 0xC0u || (cm & 1u) != 0u)) {
+			vec2 uc = (vec2(ob) + 1.0) / 4.0; float nr = 0.0;
+			for (int j = 0; j < 5; j++) { vec2 q = uc + 4.0 * vec2(j == 1 ? 1 : (j == 2 ? -1 : 0), j == 3 ? 1 : (j == 4 ? -1 : 0));
+				nr += (Zq(q) > 0.012 || Zq(q + vec2(0.0, 12.0)) > 0.012) ? 0.2 : 0.0; }
+			if (pbox(vec2(ob))) nr = 1.0;
+			keep = wv * nr; }
+		if ((ext.e[221] >> 24) == 0xC0u && (ext.e[221] & 64u) != 0u) keep = max(keep, hudz(vec2(ob)));
+		if (keep >= 1.0) return;
+		K = -(1.0 - keep);   // < 0: whole-screen weight for the loop below
+	} else if (pbox(vec2(ob))) return;   // (RC9) player box (2x2 block): no flow lens
+	float T0 = K >= 4.5 ? 0.3 : ((K < 1.5 || K >= 2.5) ? 0.5 : 0.3);   // zone threshold depends on the flow mode
+	for (int j = 0; j < 4; j++) {
+		ivec2 pi = ob + ivec2(j & 1, j >> 1); vec2 p = vec2(pi), u = (p + 0.5) / 4.0;
+		float m = K < 0.0 ? -K : K >= 0.5 ? clamp((textureLod(sampler2D(zmt, samp), u / vec2(OQ16W * 4, OQ16H * 4), 0.0).r - T0) / 0.4, 0.0, 1.0) : 0.0;
+		if (K2 >= 0.5 && K >= 0.0) m = max(m, z2m(u));
+		if (m <= 0.0) continue;
+		vec3 G = imageLoad(outi, pi).rgb;
+		GSTORE(outi, pi, vec4(mix(G, FM(p, u), m), 1.0));
+	}
+}

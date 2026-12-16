@@ -1,0 +1,66 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// (LPZ 2.x, de fg_viagem/fluxo/glsl/cb_m.comp, Viagens 13/12; B agora r8: so leva 0/1) COMBO - passes separaveis em Q (morfologia quadrada, caixa, gauss). Compilar com -DST=1..4 -DDIR=0 (horizontal) | 1 (vertical).
+// Canais (A rgba16f, B rgba16f):
+//  ST1: A.r pe: erode r2 | A.g par: dilata r2 | A.b soma 5 de d255 | A.a fant: erode r1 | B.r hud: dilata r4
+//  ST2: A.r pe: dilata r9 (abre 5x5 + dilata 15x15) | A.g par: erode r2 (fecha 5x5) | A.b est: erode r2 de (soma25 < 50) | A.a fant: dilata r3 | B.r hud
+//  ST3: A.g par: dilata r4 (fim do carro proprio); no vertical sai A = (pe, fant|par, est, hud)
+//  ST4: gauss sigma 1,5 (9 taps) em A.g e A.b; no vertical sai w (r8): max(gauss(fant|par), gauss(est)), 1 em pe|hud|est
+// Referencia: fg_viagem/fluxo/combo_spec.py (peso, passes B).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D tA;
+layout(binding = 1) uniform texture2D tB;
+#if ST == 4 && DIR == 1
+layout(binding = 2, r8) uniform writeonly image2D oW;
+#else
+layout(binding = 2, rgba16f) uniform writeonly image2D oA;
+layout(binding = 3, r8) uniform writeonly image2D oB;
+#endif
+const ivec2 Q = ivec2(960, 540);
+#if DIR == 0
+const ivec2 E = ivec2(1, 0);
+#else
+const ivec2 E = ivec2(0, 1);
+#endif
+ivec2 P; vec4 A(int k) { return texelFetch(tA, clamp(P + k * E, ivec2(0), Q - 1), 0); }
+vec4 Bt(int k) { return texelFetch(tB, clamp(P + k * E, ivec2(0), Q - 1), 0); }
+const float GS[5] = float[](0.26656, 0.21344, 0.10959, 0.03607, 0.00761);   // gauss sigma 1,5 normalizado em 9 taps (centro, +-1..4)
+void main() {
+	P = ivec2(gl_GlobalInvocationID.xy); if (any(greaterThanEqual(P, Q))) return;
+	vec4 c = A(0), b = Bt(0);
+#if ST == 1
+	float pe = 1.0, par = 0.0, ds = 0.0, fa = 1.0, hu = 0.0;
+	for (int k = -2; k <= 2; k++) { vec4 a = A(k); pe = min(pe, a.r); par = max(par, a.g); ds += a.b; }
+	for (int k = -1; k <= 1; k++) fa = min(fa, A(k).a);
+	for (int k = -4; k <= 4; k++) hu = max(hu, Bt(k).r);
+	imageStore(oA, P, vec4(pe, par, ds, fa)); imageStore(oB, P, vec4(hu, 0, 0, 0));
+#elif ST == 2
+	float pe = 0.0, par = 1.0, es = 1.0, fa = 0.0;
+	for (int k = -9; k <= 9; k++) pe = max(pe, A(k).r);
+	for (int k = -2; k <= 2; k++) { vec4 a = A(k); par = min(par, a.g);
+#if DIR == 0
+		es = min(es, a.b < 49.5 ? 1.0 : 0.0);     // horizontal: A.b ainda e a soma 5x5 -> teste caixa < 2/255
+#else
+		es = min(es, a.b);
+#endif
+	}
+	for (int k = -3; k <= 3; k++) fa = max(fa, A(k).a);
+	imageStore(oA, P, vec4(pe, par, es, fa)); imageStore(oB, P, b);
+#elif ST == 3
+	float par = 0.0; for (int k = -4; k <= 4; k++) par = max(par, A(k).g);
+#if DIR == 0
+	imageStore(oA, P, vec4(c.r, par, c.b, c.a)); imageStore(oB, P, b);
+#else
+	imageStore(oA, P, vec4(c.r, max(c.a, par), c.b, b.r)); imageStore(oB, P, b);
+#endif
+#else
+	float g1 = GS[0] * c.g, g2 = GS[0] * c.b;
+	for (int k = 1; k <= 4; k++) { vec4 m = A(-k), p = A(k); g1 += GS[k] * (m.g + p.g); g2 += GS[k] * (m.b + p.b); }
+#if DIR == 0
+	imageStore(oA, P, vec4(c.r, g1, g2, c.a)); imageStore(oB, P, vec4(c.b, 0, 0, 0));   // B.r = est sem filtro (para o "1 em est")
+#else
+	float w = max(g1, g2); if (c.r > 0.5 || c.a > 0.5 || b.r > 0.5) w = 1.0;
+	imageStore(oW, P, vec4(w));
+#endif
+#endif
+}

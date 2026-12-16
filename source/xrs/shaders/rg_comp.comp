@@ -1,0 +1,267 @@
+// Car motion blur and the under-car lens, in one pass over the 4K output (one invocation per 2x2 pixels).
+// Blur: pixels inside the car mask are blurred along the car's vector. Lens: in the band below each car the
+// generated pixel is rebuilt from the two real frames, following the camera for the ground and the car for the
+// wheels and its shadow.
+// Inputs: MQ (car mask), RGB (car table, camera), EXTB, previous/current frame, VQ. Output: generated frame (in place).
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "rg_common.glsl"
+// Tuning constants
+#ifndef SEPS
+#define SEPS 0.02
+#endif
+#ifndef STAU
+#define STAU 0.05
+#endif
+#define RODA 0.50
+#define SUP 0.60
+#ifndef RODA
+#define RODA 0.30
+#endif
+#ifndef SSW
+#define SSW 0.8
+#endif
+#ifndef SSU
+#define SSU 0.5
+#endif
+#ifndef SSD
+#define SSD 0.9
+#endif
+#ifndef SR
+#define SR PXS(64.0)
+#endif
+#ifndef SMV0
+#define SMV0 0.03
+#endif
+#ifndef SMV1
+#define SMV1 0.08
+#endif
+#ifndef SBR
+#define SBR PXS(6.0)
+#endif
+#ifndef SDK0
+#define SDK0 0.70
+#endif
+#ifndef SDK1
+#define SDK1 0.85
+#endif
+#ifndef SOCC
+#define SOCC 0.08
+#endif
+#ifndef SDOWN
+#define SDOWN 0.15
+#endif
+#ifndef SUP
+#define SUP 0.35
+#endif
+#ifndef RW2
+#define RW2 PXS(2.0)
+#endif
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D mq;
+layout(std430, binding = 1) readonly buffer RGB { uint r[]; } rg;
+layout(binding = 2, rgba8) uniform image2D outi;
+layout(binding = 3) uniform sampler samp;
+layout(std430, binding = 4) readonly buffer EXTB { uint e[]; } ext;
+layout(binding = 5) uniform texture2D prevt;   // previous frame (N)
+layout(binding = 6) uniform texture2D curt;   // current frame (N+1)
+layout(binding = 7) uniform texture2D vq;   // VQ from rg_mov: (vector, depth, moving) of the current frame at 960x540
+// Clean-frame reads. The counter/menu is drawn into the real frames before they reach this pass, so both
+// source frames carry UI pixels. EXTB keeps two slots (e[1010] & 1 = slot of the current frame):
+// e[1000 + 2v] what was drawn (1 counter, 2 panel), e[1001 + 2v] counter x origin, e[1012/1013 + 2v] panel box,
+// and a 2x2-pixel bit mask of the counter glyphs at e[1024 + v * 7424]. A masked pixel is read from the other
+// frame when it is clean there, else from clean neighbours; panel pixels use the nearest point outside the box.
+uint pv_sc() { return ext.e[1010] & 1u; }
+uvec4 pv_box(uint v) { uint a = ext.e[1012u + 2u * v], c = ext.e[1013u + 2u * v]; return uvec4(a & 0xffffu, a >> 16u, c & 0xffffu, c >> 16u); }   // panel box (x0, y0, x1, y1), written by hb2_cmclr
+// True when pixel o of slot v is covered by the UI.
+bool pv_mk(uint v, ivec2 o) {
+	uint fl = ext.e[1000u + 2u * v];
+	if (fl == 0u) return false;
+	if ((fl & 2u) != 0u) { ivec4 b = ivec4(pv_box(v)); return o.x >= b.x && o.y >= b.y && o.x < b.z && o.y < b.w; }
+	ivec2 q = o - ivec2(int(ext.e[1001u + 2u * v]), 0);
+	if (q.x < 0 || q.y < 0 || q.x >= 1024 || q.y >= 928) return false;
+	uint i = uint((q.y >> 1) * 512 + (q.x >> 1));
+	return ((ext.e[1024u + v * 7424u + (i >> 5u)] >> (i & 31u)) & 1u) != 0u;
+}
+vec4 pv_raw(bool cur, ivec2 o) { o = clamp(o, ivec2(0), ivec2(OUT_W - 1, OUT_H - 1)); return cur ? texelFetch(curt, o, 0) : texelFetch(prevt, o, 0); }
+vec4 pv_fix(bool cur, ivec2 o) {
+	uint sc = pv_sc(), sx = cur ? sc : sc ^ 1u, so = cur ? sc ^ 1u : sc;
+	if (!pv_mk(sx, o)) return pv_raw(cur, o);
+	if ((ext.e[1000u + 2u * sx] & 2u) != 0u) {   // panel: nearest point outside the box
+		ivec4 b = ivec4(pv_box(sx));
+		int dl = o.x - b.x + 1, dr = b.z - o.x, dt = o.y - b.y + 1, db = b.w - o.y; int m = min(min(dl, dr), min(dt, db));
+		ivec2 q = m == dl ? ivec2(b.x - 1, o.y) : m == dr ? ivec2(b.z, o.y) : m == dt ? ivec2(o.x, b.y - 1) : ivec2(o.x, b.w);
+		return pv_raw(cur, q);
+	}
+	if (!pv_mk(so, o)) return pv_raw(!cur, o);
+	vec4 a = vec4(0.0); float n = 0.0; ivec2 q;   // average of the clean neighbours 8 px away
+	q = o + ivec2(PXI(8), 0);  if (!pv_mk(sx, q)) { a += pv_raw(cur, q); n += 1.0; }
+	q = o - ivec2(PXI(8), 0);  if (!pv_mk(sx, q)) { a += pv_raw(cur, q); n += 1.0; }
+	q = o + ivec2(0, PXI(8));  if (!pv_mk(sx, q)) { a += pv_raw(cur, q); n += 1.0; }
+	q = o - ivec2(0, PXI(8));  if (!pv_mk(sx, q)) { a += pv_raw(cur, q); n += 1.0; }
+	return n > 0.0 ? a / n : pv_raw(cur, o);
+}
+bool pv_any() { return (ext.e[1000] | ext.e[1002]) != 0u; }
+vec4 PVF(ivec2 o, int l) { return pv_any() ? pv_fix(false, o) : texelFetch(prevt, o, l); }
+vec4 CVF(ivec2 o, int l) { return pv_any() ? pv_fix(true, o) : texelFetch(curt, o, l); }
+#ifndef PV_NOSAMP
+bool pv_in(vec2 px) {   // either slot's UI box, with a 4 px margin
+	for (uint v = 0u; v < 2u; v++) {
+		uint fl = ext.e[1000u + 2u * v];
+		if ((fl & 2u) != 0u) { vec4 b = vec4(pv_box(v)); if (px.x > b.x - PXS(4.0) && px.y > b.y - PXS(4.0) && px.x < b.z + PXS(4.0) && px.y < b.w + PXS(4.0)) return true; }
+		if ((fl & 1u) != 0u) { float x0 = float(ext.e[1001u + 2u * v]); if (px.x > x0 - PXS(4.0) && px.x < x0 + PXS(1028.0) && px.y < PXS(932.0)) return true; }
+	}
+	return false;
+}
+vec4 pv_bil(bool cur, vec2 px) { return pv_fix(cur, ivec2(floor(px))); }   // near the UI: nearest pixel, single fetch
+vec4 PVL(vec2 uv, float l) { vec2 px = uv * vec2(OUT_W, OUT_H); return pv_in(px) ? pv_bil(false, px) : textureLod(sampler2D(prevt, samp), uv, l); }
+vec4 CVL(vec2 uv, float l) { vec2 px = uv * vec2(OUT_W, OUT_H); return pv_in(px) ? pv_bil(true, px) : textureLod(sampler2D(curt, samp), uv, l); }
+#define s4p(o) PVL(((o) + 0.5) / OS, 0.0).rgb
+#define s4q(o) CVL(((o) + 0.5) / OS, 0.0).rgb
+#define box4p(q) (0.25 * (PVL(((q) + vec2(-PXS(3.0), -PXS(3.0))) / OS, 0.0).rgb + PVL(((q) + vec2(PXS(3.0), -PXS(3.0))) / OS, 0.0).rgb + PVL(((q) + vec2(-PXS(3.0), PXS(3.0))) / OS, 0.0).rgb + PVL(((q) + vec2(PXS(3.0), PXS(3.0))) / OS, 0.0).rgb))
+#define box4q(q) (0.25 * (CVL(((q) + vec2(-PXS(3.0), -PXS(3.0))) / OS, 0.0).rgb + CVL(((q) + vec2(PXS(3.0), -PXS(3.0))) / OS, 0.0).rgb + CVL(((q) + vec2(-PXS(3.0), PXS(3.0))) / OS, 0.0).rgb + CVL(((q) + vec2(PXS(3.0), PXS(3.0))) / OS, 0.0).rgb))
+#endif
+
+float mw(vec2 u) { return textureLod(sampler2D(mq, samp), u / vec2(QW, QH), 0.0).g; }   // car mask weight at 960-grid position u
+float rf(uint i) { return uintBitsToFloat(rg.r[i]); }
+// (RC8; RC9: 4K too) tune "blur_prota" (EXT[215], native default 1): the player's character (or own car) is not a car to blur. The rigid
+// detector also boxes the character when it moves on screen (camera lag), and the car blur (desfoque) smeared it: on the
+// console, desfoque 0 made the character sharp again. Player box: tall (>= 25% of the screen), reaching the lower quarter
+// and crossing the band 30..70% of the width (third-person framing). Such a box gets no car blur (the lens stays: with
+// desfoque 0 it was still on and the character was fine).
+bool prota(uint o) { if (ext.e[40] != 0x4C505A31u || ext.e[215] == 0u) return false;
+	vec4 b = vec4(rf(o + 7u), rf(o + 8u), rf(o + 9u), rf(o + 10u));
+	return b.w - b.y + 1.0 >= 0.25 * float(QH) && b.w >= 0.75 * float(QH) && b.z >= 0.3 * float(QW) && b.x <= 0.7 * float(QW); }
+// Pixel of car k in the current frame (same test as rg_msk)
+bool carN1(ivec2 q, uint o, float zc) {
+	if (q.x < 0 || q.y < 0 || q.x >= QW || q.y >= QH) return false;
+	if (rg.r[TL + (q.y / 8) * TW + q.x / 8] != rg.r[o + 11u]) return false;
+	vec4 a = texelFetch(vq, q, 0); return a.w > 0.5 && a.z < zc * 1.12 && a.z > zc / 1.12;
+}
+// Distance from q to the screen border, in 4K pixels
+float edg(vec2 q) { return min(min(q.x, float(OUT_W - 1) - q.x), min(q.y, float(OUT_H - 1) - q.y)); }
+// Car depth test only (spinning wheels are not flagged as moving)
+bool carZ(ivec2 q, uint o, float zc) {
+	if (q.x < 0 || q.y < 0 || q.x >= QW || q.y >= QH) return false;
+	float z = texelFetch(vq, q, 0).z; return z < zc * 1.12 && z > zc / 1.12;
+}
+void main() {
+	ivec2 ob = 2 * ivec2(gl_GlobalInvocationID.xy);
+	if (ob.x >= OUT_W || ob.y >= OUT_H) return;
+	uint n = rg.r[7];
+	if (n == 0u) return;
+	if (ext.e[40] == 0x4C505A31u && uintBitsToFloat(ext.e[44]) < 0.5) return;   // rigid pass disabled
+	float L = ext.e[40] == 0x4C505A31u ? uintBitsToFloat(ext.e[43]) : 3.0;   // blur strength
+	float LS = (ext.e[40] == 0x4C505A31u && ext.e[47] != 0u) ? uintBitsToFloat(ext.e[47]) : 1.0;   // shadow lens strength (unset = on)
+	// Band below the car (wb) and the wider shadow region (wsr) of the first car that contains this block
+	vec2 ub = (vec2(ob) + 1.0) / 4.0; int kb = -1; float wb = 0.0, wsr = 0.0;
+	if (LS > 0.0) for (uint k = 0u; k < min(n, 8u) && kb < 0; k++) {
+		uint o = CB + 16u * k; vec2 vm = vec2(rf(o), rf(o + 1u)); vec4 b = vec4(rf(o + 7u), rf(o + 8u), rf(o + 9u), rf(o + 10u)); float h = b.w - b.y + 1.0;
+		float x0 = min(b.x, b.x + vm.x), x1 = max(b.z, b.z + vm.x), yb = max(b.w, b.w + vm.y);
+		float es = min(min(ub.x - (x0 - SSW * h), (x1 + SSW * h) - ub.x), min(ub.y - (yb - SSU * h), (yb + SSD * h) - ub.y));
+		if (es > 0.0) {
+			kb = int(k); wsr = clamp(es / PXS(10.0), 0.0, 1.0);
+			float e = min(min(ub.x - (x0 - PXS(8.0)), (x1 + PXS(8.0)) - ub.x), min(ub.y - (yb - SUP * h), (yb + SDOWN * h + PXS(8.0)) - ub.y));
+			wb = clamp(e / PXS(6.0), 0.0, 1.0);
+		}
+	}
+	for (int j = 0; j < 4; j++) {
+		ivec2 p = ob + ivec2(j & 1, j >> 1); vec2 u = (vec2(p) + 0.5) / 4.0;
+		float w = mw(u);
+		// Car blur along the car vector
+		if (w >= 1.0 / 512.0 && L > 0.0) {
+			w = min(w, min(min(mw(u + vec2(RW2, 0.0)), mw(u - vec2(RW2, 0.0))), min(mw(u + vec2(0.0, RW2)), mw(u - vec2(0.0, RW2)))));
+			int id = int(texelFetch(mq, clamp(ivec2(u), ivec2(0), ivec2(QW - 1, QH - 1)), 0).r * 255.0 + 0.5);
+			if (w >= 1.0 / 512.0 && id > 0) {
+				uint o = CB + 16u * uint(id - 1); vec2 v4 = 4.0 * vec2(rf(o), rf(o + 1u)); float lv = length(v4);
+				if (prota(o)) lv = 0.0;   // (RC9: 4K too)
+				if (lv > PXS(8.0)) {
+					vec2 d = v4 / lv * min(0.25 * lv, PXS(4.0) * L);
+					vec3 G = imageLoad(outi, p).rgb, a = vec3(0.0);
+					for (int t = 0; t < 7; t++) a += imageLoad(outi, clamp(ivec2(round(vec2(p) + (float(t) / 6.0 - 0.5) * d)), ivec2(0), ivec2(OUT_W - 1, OUT_H - 1))).rgb;
+					GSTORE(outi, p, vec4(mix(G, a / 7.0, w), 1.0));
+				}
+			}
+		}
+		// Under-car lens
+		if (kb < 0) continue;
+		uint o = CB + 16u * uint(kb); vec2 vm = vec2(rf(o), rf(o + 1u)); float zc = rf(o + 2u);
+		ivec2 q = clamp(ivec2(u), ivec2(0), ivec2(QW - 1, QH - 1)); float Z = texelFetch(vq, q, 0).z;
+		float Zn = max(max(texelFetch(vq, clamp(q + ivec2(PXI(2), PXI(2)), ivec2(0), ivec2(QW - 1, QH - 1)), 0).z, texelFetch(vq, clamp(q + ivec2(-PXI(2), PXI(2)), ivec2(0), ivec2(QW - 1, QH - 1)), 0).z),
+		               max(texelFetch(vq, clamp(q + ivec2(PXI(2), -PXI(2)), ivec2(0), ivec2(QW - 1, QH - 1)), 0).z, texelFetch(vq, clamp(q + ivec2(-PXI(2), -PXI(2)), ivec2(0), ivec2(QW - 1, QH - 1)), 0).z));
+		for (int r = 0; r < 4; r++) { ivec2 qo = q + ivec2(r == 0 ? PXI(5) : (r == 1 ? -PXI(5) : 0), r == 2 ? PXI(5) : (r == 3 ? -PXI(5) : 0)); float zz = texelFetch(vq, clamp(qo, ivec2(0), ivec2(QW - 1, QH - 1)), 0).z; Zn = max(Zn, zz); }
+		bool perto = Zn > zc * 1.6;   // something much closer nearby: leave the shadow alone
+		if (Z > zc * 1.6) continue;   // something in front of the car (reversed depth: larger = closer)
+		// Sources that move with the car: current frame at p - vm/2, previous frame at p + vm/2
+		vec3 Ac = CVL((vec2(p) - 2.0 * vm + 0.5) / OS, 0.0).rgb, Bc = PVL((vec2(p) + 2.0 * vm + 0.5) / OS, 0.0).rgb;
+		const vec3 l3 = vec3(1.0 / 3.0);
+		// Camera-induced vector here, as in rg_mov
+		float f = rf(6u); vec3 cw = vec3(rf(0u), rf(1u), rf(2u)), ct = vec3(rf(3u), rf(4u), rf(5u));
+		float x = (u.x - float(QW / 2)) / f, y = (u.y - float(QH / 2)) / f; bool sky = Z <= 0.0;
+		vec3 Q = rotv(cw, vec3(x, y, 1.0) / (sky ? 1e-6 : Z)) + (sky ? vec3(0.0) : ct);
+		vec2 c = vec2(f * Q.x / Q.z - f * x, f * Q.y / Q.z - f * y);
+		vec2 pa = vec2(p) - 2.0 * c, pb = vec2(p) + 2.0 * c;   // half vector, 960 grid -> 4K
+		vec3 A = CVL((pa + 0.5) / OS, 0.0).rgb, B = PVL((pb + 0.5) / OS, 0.0).rgb;   // ground sources, following the camera
+		// Near the border, where a source falls off screen for a car moving across it, fall back to the current frame
+		float esr = min(min(edg(vec2(p) - 2.0 * vm), edg(vec2(p) + 2.0 * vm)), min(edg(pa), edg(pb)));
+		float ew = mix(1.0, smoothstep(PXS(24.0), PXS(96.0), esr), smoothstep(PXS(2.0), PXS(4.0), length(vm)) * smoothstep(PXS(8.0), PXS(24.0), edg(vec2(p)) - esr));
+		if (ew < 1.0 && wb > 0.0) { vec3 G0 = imageLoad(outi, p).rgb, R = CVL((vec2(p) + 0.5) / OS, 0.0).rgb;
+			GSTORE(outi, p, vec4(mix(G0, R, (1.0 - ew) * wb * min(LS, 1.0)), 1.0)); }
+		float wdl = 0.0;
+		do {
+		if (wb <= 0.0) break;
+		float wl = wb;
+		// Ground target: keep the pixel when it lies between the two ground sources, else their average; where they
+		// disagree (a gap opening or closing) take the side given by the car's direction of travel
+		vec3 G = imageLoad(outi, p).rgb;
+		vec4 bx = vec4(rf(o + 7u), rf(o + 8u), rf(o + 9u), rf(o + 10u)); vec2 cm = 0.5 * (bx.xy + bx.zw) + 0.5 * vm;
+		vec3 S = mix(B, A, smoothstep(-PXS(6.0), PXS(6.0), dot(u - cm, normalize(vm + vec2(1e-4, 0.0)))));
+		vec3 Tg = mix(clamp(G, min(A, B) - SEPS, max(A, B) + SEPS), 0.5 * (A + B), smoothstep(STAU, 2.0 * STAU, min(dot(abs(G - A), l3), dot(abs(G - B), l3))));
+		Tg = mix(Tg, S, smoothstep(SOCC, 2.0 * SOCC, dot(abs(A - B), l3)));
+		// Extend the car mask 3 px down where the two car sources agree
+		float wd = max(w, max(mw(u - vec2(0.0, PXS(1.5))), mw(u - vec2(0.0, PXS(3.0)))) * (1.0 - smoothstep(SOCC, 2.0 * SOCC, dot(abs(Ac - Bc), l3))));
+		// Only the wheel band (lowest RODA of the car height) is taken from the real frame
+		float hb = bx.w - bx.y + 1.0, yb = bx.w + 0.5 * vm.y;
+		float wr = smoothstep(yb - RODA * hb - PXS(3.0), yb - RODA * hb + PXS(3.0), u.y);
+		// The source pixel must be car in the current frame
+		float srcCar = carN1(ivec2(u - 0.5 * vm), o, zc) ? 1.0 : 0.0;
+		wd *= srcCar;
+		// Wheel holes in the mask: car depth here and at the source, and the two car sources agreeing
+		if (wr > 0.0 && u.y <= yb + 1.0 && carZ(ivec2(u), o, zc) && carZ(ivec2(u - 0.5 * vm), o, zc))
+			wd = max(wd, (1.0 - smoothstep(0.18, 0.32, dot(abs(Ac - Bc), l3))) / 1.5);
+		vec3 T = mix(Tg, Ac, clamp(wd * 1.5, 0.0, 1.0) * wr);
+		wdl = clamp(wd * 1.5, 0.0, 1.0);
+		if (wd > 0.0 && wr <= 0.0) break;
+		GSTORE(outi, p, vec4(mix(G, T, wl * ew * min(LS, 1.0)), 1.0));
+		} while (false);
+		// Car shadow: ground that changes with the car's motion (not the camera's) is painted from the car-aligned sources
+		if (wsr <= 0.0 || wdl >= 1.0) continue;
+		const vec3 ly = vec3(0.299, 0.587, 0.114);
+		vec2 pc = vec2(p) - 2.0 * vm; float l0 = dot(CVL((pc + vec2(SR, 0.0) + 0.5) / OS, 0.0).rgb, ly), l1 = dot(CVL((pc - vec2(SR, 0.0) + 0.5) / OS, 0.0).rgb, ly);
+		float l2 = dot(CVL((pc + vec2(0.0, SR) + 0.5) / OS, 0.0).rgb, ly), l3b = dot(CVL((pc - vec2(0.0, SR) + 0.5) / OS, 0.0).rgb, ly);
+		float Lw = max((l0 + l1 + l2 + l3b - min(min(l0, l1), min(l2, l3b))) / 3.0, 0.02);   // wide-area light: mean of the 3 brightest taps
+		vec3 G2 = imageLoad(outi, p).rgb;
+		// Moving shadow: the camera pair disagrees, the car pair agrees
+		float dCam = abs(dot(A - B, ly)), dCar = abs(dot(Ac - Bc, ly));
+		float lmin = min(min(dot(A, ly), dot(B, ly)), min(min(dot(Ac, ly), dot(Bc, ly)), dot(G2, ly))) / Lw;
+		float sh = smoothstep(SMV0, SMV1, dCam - dCar) * (1.0 - smoothstep(SDK0, SDK1, lmin));
+		// In the band below the car, also paint a shadow that is static on screen
+		float dAc = dot(Ac, ly) / Lw, dBc = dot(Bc, ly) / Lw;
+		float srcG = carN1(ivec2(u - 0.5 * vm), o, zc) ? 0.0 : 1.0;
+		sh = max(sh, wb * srcG * (1.0 - smoothstep(0.03, 0.07, dCar)) * (1.0 - smoothstep(SDK0, SDK1, max(dAc, dBc))));
+		sh *= srcG;
+		// Skip where the pixel matches none of the four sources
+		float dO = min(min(dot(abs(G2 - Ac), l3), dot(abs(G2 - Bc), l3)), min(dot(abs(G2 - A), l3), dot(abs(G2 - B), l3)));
+		sh *= 1.0 - smoothstep(0.18, 0.28, dO);
+		float ws = perto ? 0.0 : sh * wsr * (1.0 - wdl) * (1.0 - clamp(w * 1.5, 0.0, 1.0));
+		if (ws <= 0.0) continue;
+		// Paint: average of both frames at the car position, with a small cross blur
+		vec2 pd = vec2(p) + 2.0 * vm; vec3 sA = 2.0 * Ac, sB = 2.0 * Bc;
+		for (int r = 0; r < 4; r++) { vec2 d = vec2(r == 0 ? SBR : (r == 1 ? -SBR : 0.0), r == 2 ? SBR : (r == 3 ? -SBR : 0.0));
+			sA += CVL((pc + d + 0.5) / OS, 0.0).rgb; sB += PVL((pd + d + 0.5) / OS, 0.0).rgb; }
+		vec3 T2 = (sA + sB) / 12.0;
+		GSTORE(outi, p, vec4(mix(G2, T2, ws * ew * min(LS, 1.0)), 1.0));
+	}
+}

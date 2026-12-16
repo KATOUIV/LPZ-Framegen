@@ -1,0 +1,9 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "lt_common.glsl"
+// (TEST86-LITE) depois do vg_sync_gmont: EXT[103] = 0 (o gmont so mistura com o Lite dentro da lista do Lite + XRS). 1 grupo.
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 0) buffer EXTB { uint e[]; } ext;
+void main() { if (gl_LocalInvocationIndex == 0u) ext.e[103] = 0u; }

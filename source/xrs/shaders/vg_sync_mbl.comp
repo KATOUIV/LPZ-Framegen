@@ -1,0 +1,82 @@
+// XRS Sync - light motion blur on the generated frame (reads and writes the same image, per 2x2 block).
+// 1) Objects moving on their own with a still camera (and the ground next to them): 7 taps along the
+//    motion vector. Strength from EXT[43].
+// 2) Corrective blur where the interpolation is unsure and the content moves: strength from EXT[46].
+// HUD, overlay and menu pixels are left alone.
+// In: motion vectors, game HUD, EXT, UI, vg_sync_decb. In/out: rgba8 generated frame.
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(binding = 0) uniform texture2D mvt;   // motion vectors of N+1
+layout(binding = 1) uniform texture2D uit;   // game HUD layer
+layout(std430, binding = 2) readonly buffer EXTB { uint e[]; } ext;
+bool lpz_cnt(ivec2 o) {   // LPZ overlay card box (EXT[1012..1015]), with an 8 px margin: these pixels keep the real frame
+	for (uint v = 0u; v < 2u; v++) { uint b1 = ext.e[1013u + 2u * v]; if (b1 == 0u || (ext.e[1000u + 2u * v] & 2u) == 0u) continue; uint b0 = ext.e[1012u + 2u * v];
+		if (o.x >= int(b0 & 0xffffu) - PXI(8) && o.y >= int(b0 >> 16u) - PXI(8) && o.x < int(b1 & 0xffffu) + PXI(8) && o.y < int(b1 >> 16u) + PXI(8)) return true; }
+	return false; }
+layout(std430, binding = 3) readonly buffer UIB { uint w[]; } ui;
+layout(binding = 4, rgba8) uniform image2D outi;   // generated frame
+layout(binding = 5) uniform texture2D dct;   // vg_sync_decb (960x540): r = wbg, a = soft-blend map
+const vec2 OS = vec2(OUT_W, OUT_H);
+// Motion vector of the texel under q (4K pixels).
+vec2 vat(vec2 q, vec2 s, float k, int RW, int RH) {
+	ivec2 p = clamp(ivec2(round((q + 0.5) * s - 0.5)), ivec2(1), ivec2(max(RW - 2, 1), max(RH - 2, 1)));
+	return texelFetch(mvt, p, 0).xy * k / s;
+}
+bool hud(vec2 q) { vec4 u = UITF(clamp(ivec2(q), ivec2(0), ivec2(OUT_W - 1, OUT_H - 1))); return max(u.a, max(u.r, max(u.g, u.b))) >= 0.02; }
+void main() {
+	ivec2 ob = 2 * ivec2(gl_GlobalInvocationID.xy);
+	if (ob.x >= OUT_W + min(pc.EW, 0) || ob.y >= OUT_H) return;
+	if (ui.w[408] == 0u || ui.w[407] != 4u) return;
+	bool tn = ext.e[40] == 0x4C505A31u;
+	float L = tn ? uintBitsToFloat(ext.e[43]) : 0.0, S = tn ? uintBitsToFloat(ext.e[46]) : 0.0;
+	if (!(L > 0.0) && !(S > 0.0)) return;
+	int RW = max(int(ext.e[0]), 1), RH = max(int(ext.e[1]), 1);
+	if (ext.e[2] < uint(RW * RH) / 4000u || ext.e[6] * 200u > uint(max(RW / 4, 1) * max(RH / 4, 1))) return;   // static scene or unreliable vectors
+	vec2 s = vec2(RW, RH) / OS; float k = float(RW) / float(pc.EW);
+	vec2 pb = vec2(ob) + 0.5;
+	vec2 v0 = vat(pb, s, k, RW, RH); float l0 = length(v0);
+	// Corrective blur: unsure and moving.
+	float wc = 0.0; vec2 dc = vec2(0.0);
+	if (S > 0.0 && l0 > PXS(8.0)) {
+		vec4 dq = texelFetch(dct, clamp(ivec2(pb * 0.25), ivec2(0), ivec2(OQ4W - 1, OQ4H - 1)), 0);
+		wc = max(dq.a, 4.0 * dq.r * (1.0 - dq.r)) * clamp((l0 - PXS(8.0)) / PXS(16.0), 0.0, 1.0);
+		dc = v0 / l0 * min(0.15 * l0, PXS(2.0) * S);
+	}
+	// Objects moving on their own with a still camera (plus ground/shadow around them).
+	float wt = 0.0; vec2 d = vec2(0.0);
+	if (L > 0.0) {
+		vec2 v = v0; float own = l0, ring = 1.0; bool ok = true;
+		if (own < PXS(8.0)) {
+			float bo = 0.0; vec2 bv = vec2(0.0); float cn = 0.0;
+			for (int j = 0; j < 8; j++) { float a = float(j) * 0.785398; vec2 vj = vat(pb + PXS(24.0) * vec2(cos(a), sin(a)), s, k, RW, RH); float lj = length(vj); cn += lj > PXS(9.0) ? 1.0 : 0.0; if (lj > bo) { bo = lj; bv = vj; } }
+			if (bo < PXS(9.0)) ok = false;
+			v = bv; own = bo; ring = 0.5 * min(cn / 3.0, 1.0);
+		}
+		if (ok) {
+			// Camera motion test: 16 fixed screen points, at most 6 of them moving.
+			int nm = 0;
+			for (int j = 0; j < 16; j++) nm += length(vat(OS * vec2(0.2 + 0.2 * float(j & 3), 0.2 + 0.2 * float(j >> 2)), s, k, RW, RH)) > PXS(6.0) ? 1 : 0;
+			if (nm <= 6) {
+				if (ring < 1.0) wt = ring * clamp((own - PXS(8.0)) / PXS(8.0), 0.0, 1.0);
+				else { for (int j = 0; j < 5; j++) { vec2 o = j == 0 ? vec2(0.0) : vec2(j == 1 ? PXS(4.0) : (j == 2 ? -PXS(4.0) : 0.0), j == 3 ? PXS(4.0) : (j == 4 ? -PXS(4.0) : 0.0));
+					wt += clamp((length(vat(pb + o, s, k, RW, RH)) - PXS(8.0)) / PXS(8.0), 0.0, 1.0); } wt *= 0.2; }
+				d = v / own * min(0.25 * own, PXS(2.0) * L * (1.0 + clamp((own - PXS(24.0)) / PXS(48.0), 0.0, 1.0)));   // fast objects: up to 2x
+			}
+		}
+	}
+	if (wc > wt) { wt = wc; d = dc; }
+	if (wt <= 0.0) return;
+	if (hud(pb + 0.5 * d) || hud(pb - 0.5 * d)) return;
+	for (int i = 0; i < 4; i++) {
+		ivec2 o = ob + ivec2(i & 1, i >> 1);
+		if (lpz_cnt(o)) continue;   // overlay
+		if (ui.w[0] != 0u && ui.w[2] != 0u && o.x >= OPX(2570) && o.x < OPX(2570) + OPX(1200) && o.y >= OPX(340) && o.y < OPX(340) + OPX(1464)) continue;   // menu
+		if (hud(vec2(o))) continue;
+		vec4 c = imageLoad(outi, o); vec3 a = vec3(0.0);
+		for (int j = 0; j < 7; j++) { ivec2 q = clamp(ivec2(round(vec2(o) + (float(j) / 6.0 - 0.5) * d)), ivec2(0), ivec2(OUT_W - 1, OUT_H - 1)); a += lpz_cnt(q) ? c.rgb : imageLoad(outi, q).rgb; }   // taps on the overlay use the pixel itself
+		GSTORE(outi, o, vec4(mix(c.rgb, a / 7.0, wt), c.a));
+	}
+}

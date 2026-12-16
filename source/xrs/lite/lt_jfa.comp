@@ -1,0 +1,19 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "lt_common.glsl"
+// XRS Lite D2 (bench lt_jfa): jump flooding on 120x68, each block finds the nearest car block. Step PASSO_D (16/8/4/2/1).
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+layout(local_size_x = 8, local_size_y = 8) in;
+const int PASSO = PASSO_D;
+layout(binding = 0) uniform texture2D si;
+layout(binding = 1, rg16f) uniform writeonly image2D so;
+layout(std430, binding = 2) readonly buffer UIB { uint w[]; } ui;
+void main() {
+	ivec2 t = ivec2(gl_GlobalInvocationID.xy); if (t.x >= 120 || t.y >= 68) return;
+	LT_GATE(ui);
+	vec2 best = vec2(-1); float bd = 1e9;
+	for (int j = 0; j < 9; j++) { ivec2 r = t + ivec2(j % 3 - 1, j / 3 - 1) * PASSO; if (any(lessThan(r, ivec2(0))) || r.x >= 120 || r.y >= 68) continue;
+		vec2 s = texelFetch(si, r, 0).xy; if (s.x < 0.0) continue; float d = dot(s - vec2(t), s - vec2(t)); if (d < bd) { bd = d; best = s; } }
+	imageStore(so, t, vec4(best, 0, 0));
+}

@@ -1,0 +1,548 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+#ifndef LDA
+#define LDA(i) da.v[i]
+#define LDB(i) db.v[i]
+#endif
+#ifndef MLT
+#define MLT 1.5
+#endif
+// (32, Viagens 10/12) GATH ESTRUTURAL - MONTAGEM (4K, 1 pixel por invocacao). Le a decisao do bloco 4x4 (vg_sync_gdec, mais perto) e
+// faz a cor do pixel como a 31y2 (mesmo codigo do laco por pixel). Sem buscas: so leituras de cor no lugar e no passo.
+layout(binding = 0) uniform sampler samp;
+layout(binding = 1) uniform texture2D prevt;   // N
+layout(binding = 2) uniform texture2D curt;    // N+1
+layout(binding = 3) uniform texture2D mvt;     // vetores do N+1
+layout(binding = 4) uniform texture2D dpt;     // profundidade do N+1 (Z invertido)
+layout(binding = 5) uniform texture2D uit;     // HUD do jogo
+layout(std430, binding = 6) readonly restrict buffer EXTB { uint e[]; } ext;
+bool lpz_cnt(ivec2 o) {   // (58) contador do LPZ: a caixa antiga ou a do cartao novo (hb2_cmclr, e[1012..1015]) -> fica com o real, sem desfoque/warp
+	for (uint v = 0u; v < 2u; v++) { uint b1 = ext.e[1013u + 2u * v]; if (b1 == 0u || (ext.e[1000u + 2u * v] & 2u) == 0u) continue; uint b0 = ext.e[1012u + 2u * v];
+		if (o.x >= int(b0 & 0xffffu) - PXI(8) && o.y >= int(b0 >> 16u) - PXI(8) && o.x < int(b1 & 0xffffu) + PXI(8) && o.y < int(b1 >> 16u) + PXI(8)) return true; }   // (66) borda volta a 8: a de 64 (65) deixava um retangulo a 30 piscando em volta
+	return false; }
+layout(std430, binding = 7) readonly restrict buffer UIB { uint w[]; } ui;
+layout(binding = 9) uniform texture2D hdt;     // vg_sync_hudd
+layout(std430, binding = 12) readonly restrict buffer RGB { uint r[]; } rg;   // rigido: [7] n carros, [8] ligado, [16..31] parado do quadro, caixas
+layout(binding = 8, rgba8) uniform restrict image2D outi;   // (LPZ 2.x combo) lido tambem: com o combo o L do Lossless ja esta aqui
+layout(binding = 10) uniform texture2D dct;
+layout(binding = 11) uniform texture2D pdht;
+layout(std430, binding = 13) readonly restrict buffer DAB { uvec4 v[]; } da;   // (32b) vg_sync_gdec, 960x540
+layout(std430, binding = 14) readonly restrict buffer DBB { uvec2 v[]; } db;
+layout(binding = 15) uniform texture2D dmt;                            // RGBA16F, m.xy
+// (75) ENXUGA: readonly restrict nos buffers (leituras repetidas do EXTB viram uma so), PVA/PVI lidos 1x por pixel, c0 = PV_C sem
+// desenho, cna reaproveitado no lugar de s4p(bqi). Mesmas contas, mesma imagem (bancada enxuga: 0 bytes diferentes).
+// (44) QUADROS LIMPOS PARA O GERADOR. O contador/menu agora e desenhado no real ANTES de ele ir para a tela (como o
+// etaHEN); por isso o N (anterior) E o N+1 (atual) chegam ao meio com o desenho. Nada e escrito neles: so a LEITURA muda.
+// O desenho no real deixa no EXTB (64 KB, so 64 palavras usadas pelo XRS), em 2 vagas (e[1010] = vaga do N+1):
+// e[1000 + 2v] o que estava desenhado (1 contador, 2 menu resumido), e[1001 + 2v] x do contador, mascara 2x2 das
+// letras em e[1024 + v * 7424 ..]. Pixel com desenho: o outro quadro se ali estiver limpo; senao o vizinho limpo mais perto
+// (letras finas); menu resumido (painel 96% opaco): o ponto mais perto FORA da caixa. O desenho volta por cima no fim.
+uint pv_sc() { return ext.e[1010] & 1u; }
+uvec4 pv_box(uint v) { uint a = ext.e[1012u + 2u * v], c = ext.e[1013u + 2u * v]; return uvec4(a & 0xffffu, a >> 16u, c & 0xffffu, c >> 16u); }   // (57) caixa do menu ou do cartao da HUD (hb2_cmclr)
+bool pv_mk(uint v, ivec2 o) {
+	uint fl = ext.e[1000u + 2u * v];
+	if (fl == 0u) return false;
+	if ((fl & 2u) != 0u) { ivec4 b = ivec4(pv_box(v)); return o.x >= b.x && o.y >= b.y && o.x < b.z && o.y < b.w; }
+	ivec2 q = o - ivec2(int(ext.e[1001u + 2u * v]), 0);
+	if (q.x < 0 || q.y < 0 || q.x >= 1024 || q.y >= 928) return false;
+	uint i = uint((q.y >> 1) * 512 + (q.x >> 1));
+	return ((ext.e[1024u + v * 7424u + (i >> 5u)] >> (i & 31u)) & 1u) != 0u;
+}
+vec4 pv_raw(bool cur, ivec2 o) { o = clamp(o, ivec2(0), ivec2(OUT_W - 1, OUT_H - 1)); return cur ? texelFetch(curt, o, 0) : texelFetch(prevt, o, 0); }
+vec4 PV_C;   // (66) N+1 do pixel de saida (o main grava uma vez)
+// (LPZ 2.x COMBO, chave "fluxo" = Lossless, EXT 103 = 1 so com o pipe do combo) o generate do Lossless ja escreveu L no quadro gerado
+// e a mascara deixou o peso w no DM.z (cb_dmw). Saida = mix(L, G, w), w subido bilinear do Q. w = 0: fica o L (o XRS nem roda ali).
+// EXT 103 = 0 (sempre fora do combo): CBO falso, OUTW = imageStore de antes (mesma imagem, provado na bancada enxuga).
+bool CBO = false; float CBW = 1.0;
+void OUTW(ivec2 o, vec4 c) { if (CBO && CBW < 1.0) c = vec4(mix(imageLoad(outi, o).rgb, c.rgb, CBW), 1.0); imageStore(outi, o, c); }
+vec4 pv_fix(bool cur, ivec2 o) {
+	uint sc = pv_sc(), sx = cur ? sc : sc ^ 1u, so = cur ? sc ^ 1u : sc;
+	if (!pv_mk(sx, o)) return pv_raw(cur, o);
+	if ((ext.e[1000u + 2u * sx] & 2u) != 0u) return PV_C;   // (66) amostra caiu no menu/cartao: o N+1 do pixel de saida (antes: borda esticada = riscos e rastro)
+	if (!pv_mk(so, o)) return pv_raw(!cur, o);
+	vec4 a = vec4(0.0); float n = 0.0; ivec2 q;   // 4 vizinhos a 8 px (as letras tem 4-8 px de traco); sem laco: codigo pequeno
+	q = o + ivec2(PXI(8), 0);  if (!pv_mk(sx, q)) { a += pv_raw(cur, q); n += 1.0; }
+	q = o - ivec2(PXI(8), 0);  if (!pv_mk(sx, q)) { a += pv_raw(cur, q); n += 1.0; }
+	q = o + ivec2(0, PXI(8));  if (!pv_mk(sx, q)) { a += pv_raw(cur, q); n += 1.0; }
+	q = o - ivec2(0, PXI(8));  if (!pv_mk(sx, q)) { a += pv_raw(cur, q); n += 1.0; }
+	return n > 0.0 ? a / n : pv_raw(cur, o);
+}
+bool pv_any() { return (ext.e[1000] | ext.e[1002]) != 0u; }
+#ifdef NOPV   // (TEST81) variante leve: so roda nos quadros sem contador/menu do LPZ desenhado (EXT[1000] | EXT[1002] = 0), sem o caminho pv_fix
+const bool PVA = false, PVI = false;
+#else
+bool PVA = false, PVI = false;   // (75) pv_any() e "alguma vaga com caixa/contador" (pv_in pode dar true), lidos 1x no main
+#endif
+vec4 PVF(ivec2 o, int l) { return PVA ? pv_fix(false, o) : texelFetch(prevt, o, l); }
+vec4 CVF(ivec2 o, int l) { return PVA ? pv_fix(true, o) : texelFetch(curt, o, l); }
+#ifndef PV_NOSAMP
+bool pv_in(vec2 px) {   // caixa larga das 2 vagas (menu ou contador) + 30 px da busca
+	for (uint v = 0u; v < 2u; v++) {
+		uint fl = ext.e[1000u + 2u * v];
+		if ((fl & 2u) != 0u) { vec4 b = vec4(pv_box(v)); if (px.x > b.x - PXS(4.0) && px.y > b.y - PXS(4.0) && px.x < b.z + PXS(4.0) && px.y < b.w + PXS(4.0)) return true; }
+		if ((fl & 1u) != 0u) { float x0 = float(ext.e[1001u + 2u * v]); if (px.x > x0 - PXS(4.0) && px.x < x0 + PXS(1028.0) && px.y < PXS(932.0)) return true; }
+	}
+	return false;
+}
+vec4 pv_bil(bool cur, vec2 px) { return pv_fix(cur, ivec2(floor(px))); }   // perto do desenho: pixel mais perto (1 leitura)
+vec4 PVL(vec2 uv, float l) { vec2 px = uv * vec2(OUT_W, OUT_H); return (PVI && pv_in(px)) ? pv_bil(false, px) : textureLod(sampler2D(prevt, samp), uv, l); }
+vec4 CVL(vec2 uv, float l) { vec2 px = uv * vec2(OUT_W, OUT_H); return (PVI && pv_in(px)) ? pv_bil(true, px) : textureLod(sampler2D(curt, samp), uv, l); }
+#define s4p(o) PVL(((o) + 0.5) / OS, 0.0).rgb
+#define s4q(o) CVL(((o) + 0.5) / OS, 0.0).rgb
+#define box4p(q) (0.25 * (PVL(((q) + vec2(-PXS(3.0), -PXS(3.0))) / OS, 0.0).rgb + PVL(((q) + vec2(PXS(3.0), -PXS(3.0))) / OS, 0.0).rgb + PVL(((q) + vec2(-PXS(3.0), PXS(3.0))) / OS, 0.0).rgb + PVL(((q) + vec2(PXS(3.0), PXS(3.0))) / OS, 0.0).rgb))
+#define box4q(q) (0.25 * (CVL(((q) + vec2(-PXS(3.0), -PXS(3.0))) / OS, 0.0).rgb + CVL(((q) + vec2(PXS(3.0), -PXS(3.0))) / OS, 0.0).rgb + CVL(((q) + vec2(-PXS(3.0), PXS(3.0))) / OS, 0.0).rgb + CVL(((q) + vec2(PXS(3.0), PXS(3.0))) / OS, 0.0).rgb))
+#endif
+
+const vec2 OS = vec2(OUT_W, OUT_H);
+float maxc(vec3 v) { return max(v.r, max(v.g, v.b)); }
+vec3 s4(texture2D t, vec2 o) { return textureLod(sampler2D(t, samp), (o + 0.5) / OS, 0.0).rgb; }
+// (viagem 08/12) BICUBICA COM TRAVA: Catmull-Rom em 5 leituras bilineares (cantos fora) + trava no min/max dos 4 texels
+// em volta (sem halo). O bilinear num passo fracionado borra ate meio pixel: o carro andando ficava ~10% mais mole que nos
+// reais. Bancada bench/aovivo/bicub.py (reais do jogo): nitidez 0,81 -> 0,94 (estrada), 0,94 -> 0,98 (cidade), erro igual.
+vec3 s4c(texture2D t, vec2 o) {
+	vec2 sp = o + 0.5, tp = floor(sp - 0.5) + 0.5, f = sp - tp;
+	vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+	vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
+	vec2 w12 = w1 + w2, t0 = (tp - 1.0) / OS, t3 = (tp + 2.0) / OS, t12 = (tp + w2 / w12) / OS;
+	vec3 c = textureLod(sampler2D(t, samp), vec2(t12.x, t0.y), 0.0).rgb * (w12.x * w0.y) + textureLod(sampler2D(t, samp), vec2(t0.x, t12.y), 0.0).rgb * (w0.x * w12.y)
+	       + textureLod(sampler2D(t, samp), t12, 0.0).rgb * (w12.x * w12.y) + textureLod(sampler2D(t, samp), vec2(t3.x, t12.y), 0.0).rgb * (w3.x * w12.y)
+	       + textureLod(sampler2D(t, samp), vec2(t12.x, t3.y), 0.0).rgb * (w12.x * w3.y);
+	c /= w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+	ivec2 p = clamp(ivec2(tp - 0.5), ivec2(0), ivec2(OUT_W - 2, OUT_H - 2));
+	vec3 a = texelFetch(t, p, 0).rgb, b = texelFetch(t, p + ivec2(1, 0), 0).rgb, d = texelFetch(t, p + ivec2(0, 1), 0).rgb, e = texelFetch(t, p + ivec2(1, 1), 0).rgb;
+	return clamp(c, min(min(a, b), min(d, e)), max(max(a, b), max(d, e)));
+}
+// (08/12, 30z) LUZ LARGA do N+1: media de 9 leituras bilineares (passo 3 px, +0,5 px = caixa ~7x7). Para o parado como razao.
+// (08/12) + sp = (max - min) do brilho das 9 leituras / brilho medio: caixa em cima de borda
+vec3 lb9(vec2 o, out float sp) { vec3 a = vec3(0.0); float mn = 9.0, mx = -9.0;
+	for (int j = 0; j < 9; j++) { vec3 v = s4q(o + vec2(float(j % 3 - 1), float(j / 3 - 1)) * PXS(3.0) + 0.5); a += v; float l = max(v.r, max(v.g, v.b)); mn = min(mn, l); mx = max(mx, l); }
+	a *= 1.0 / 9.0; sp = (mx - mn) / (max(a.r, max(a.g, a.b)) + 0.05); return a; }
+// (RC18, lixo_marca) the game's "no vector" marker (-10000 exact: the cinematic bars, depth 0) is not garbage: that pixel has
+// no vector (0) and the frame is not copied for it. EXT 33 = 0x4C5A3030 (tune lixo_marca 0) = the old rule (markers count as garbage).
+bool lmk() { return ext.e[33] != 0x4C5A3030u; }
+vec2 mvf(ivec2 p) { vec2 v = texelFetch(mvt, p, 0).xy; return lmk() && (v.x == -10000.0 || v.y == -10000.0) ? vec2(0.0) : v; }
+// (RC21, corte_cam) o corte pela camera so vale em cutscene: as faixas pretas (marcador -10000 do jogo) em cima e embaixo,
+// 8 amostras em cada faixa (3% e 97% da altura). Sem faixas = como a RC18 (sem corte). So roda quando o portao marcou o corte.
+bool faixas(int RW, int RH) {
+	[[dont_unroll]] for (int i = 0; i < 16; i++) { ivec2 r = ivec2(int((float(i & 7) + 0.5) * float(RW) / 8.0), (i < 8) ? int(0.03 * float(RH)) : int(0.97 * float(RH)));
+		vec2 v = texelFetch(mvt, r, 0).xy; if (v.x != -10000.0 && v.y != -10000.0) return false; }
+	return true;
+}
+uint nlixo() { uint n = ext.e[6]; return lmk() ? n - min(ext.e[8], n) : n; }   // garbage that is not the marker (vg_ext: e[6] all, e[8] markers)
+float gbd = -1.0;   // (30z7) profundidade do mais perto do ultimo mnear (o texel de onde o vetor veio)
+vec2 mnear(vec2 r, int RW, int RH) {
+	ivec2 lim = ivec2(max(RW - 2, 1), max(RH - 2, 1));             // ultima linha/coluna vazias no jogo
+	ivec2 p = clamp(ivec2(round(r)), ivec2(1), lim);
+	float bd = -1.0; vec2 bm = vec2(0.0);
+	// (30w) as 9 profundidades de uma vez e 1 vetor so no fim (antes: leitura condicional dentro do laco = 9 a 18 esperas em serie)
+	float dz[9]; for (int j = 0; j < 9; j++) dz[j] = texelFetch(dpt, clamp(p + ivec2(j % 3 - 1, j / 3 - 1), ivec2(1), lim), 0).x;
+	ivec2 bq = ivec2(-1); for (int j = 0; j < 9; j++) if (dz[j] > bd) { bd = dz[j]; bq = clamp(p + ivec2(j % 3 - 1, j / 3 - 1), ivec2(1), lim); }
+	gbd = bd;
+	return bq.x < 0 ? bm : mvf(bq);
+}
+// t em [0,1] para p - t*h ir no maximo ate a metade do caminho ate a borda [0, W-1]
+float tlim(float p, float h, float W) {
+	if (h > 1e-4) return min(1.0, p / (2.0 * h));
+	if (h < -1e-4) return min(1.0, (W - 1.0 - p) / (-2.0 * h));
+	return 1.0;
+}
+bool hmov(vec2 q) { return texelFetch(hdt, clamp(ivec2(q) / 16, ivec2(0), ivec2(OQ16W - 1, OQ16H - 1)), 0).b > 0.5; }   // (30k) bloco de HUD que anda com o mundo
+bool hmovd(vec2 q) { ivec2 c = ivec2(q) / 16; for (int j = 0; j < 9; j++) if (texelFetch(hdt, clamp(c + ivec2(j % 3 - 1, j / 3 - 1), ivec2(0), ivec2(OQ16W - 1, OQ16H - 1)), 0).b > 0.5) return true; return false; }   // (RC20) +-1 bloco: o hudm nao marca todo bloco do aviso
+bool hudat(vec2 q) { vec4 u = UITF(clamp(ivec2(round(q)), ivec2(0), ivec2(OUT_W - 1, OUT_H - 1))); return max(u.a, maxc(u.rgb)) >= 0.02; }
+float hfrac(vec2 q) {   // (28z) HUD no redor ate 24 px (a borda translucida do painel nem sempre esta na camada): satura rapido
+	{ vec4 hq = texelFetch(hdt, clamp(ivec2(q) / 16, ivec2(0), ivec2(OQ16W - 1, OQ16H - 1)), 0); if (hq.r < 0.5 || hq.b > 0.5) return 0.0; }   // (30b) nenhum HUD a 32 px: exato; (30k) icone que anda com o mundo: pode amostrar
+	float n = float(hudat(q));
+	for (int j = 0; j < 8; j++) { vec2 d = vec2(j == 0 || j == 4 ? 0.0 : (j < 4 ? 1.0 : -1.0), j == 2 || j == 6 ? 0.0 : (j > 2 && j < 6 ? -1.0 : 1.0));
+		n += float(hudat(q + PXS(12.0) * d)) + float(hudat(q + PXS(24.0) * d)); }
+	float r = min(1.0, n * (3.0 / 17.0));
+	// (29c) amostra EM CIMA do traco fino do HUD (mira, borda do mapa): troca inteira (antes so 3/17 -> copia da mira)
+	if (r < 1.0) { float hc = n > 0.0 && hudat(q) ? 1.0 : 0.0;
+		for (int j = 0; j < 8 && hc == 0.0; j++) { vec2 d = vec2(j == 0 || j == 4 ? 0.0 : (j < 4 ? 1.0 : -1.0), j == 2 || j == 6 ? 0.0 : (j > 2 && j < 6 ? -1.0 : 1.0));
+			if (hudat(q + PXS(3.0) * d)) hc = 1.0; }
+		r = max(r, hc); }
+	return r;
+}
+vec2 mraw(vec2 q, vec2 s, int RW, int RH, float k) {   // vetor do proprio texel onde a amostra caiu (px do 4K)
+	ivec2 p = clamp(ivec2(round((q + 0.5) * s - 0.5)), ivec2(1), ivec2(max(RW - 2, 1), max(RH - 2, 1)));
+	return mvf(p) * k / s;
+}
+// (09/12, 31a) BUSCA PARA A FRENTE (traseira do carro): o objeto que anda cobre este ponto no MEIO, mas no N+1 ja saiu dele (aqui
+// no N+1 e fundo). O vetor do fundo trazia o fundo para o meio = a traseira do carro so andava de 2 em 2 quadros (pisca a 30).
+// Candidato = vetor cru a 16/48/128 px nas 8 direcoes; vale se p - c/2 cai no proprio objeto (vetor ~c) e ele esta mais perto
+// (>1,05x) que o daqui; fica o mais perto. Bancada blk.py/crop30.py FWD=1 FWDZ=raw FWDD=16,48,128 (cap_0812b 13/24/43/52/55/57,
+// cap_0912g 14/28/2, cap_0912d 15, cap_0912e 23, cap_0912c 27): traseira inteira na SUV e no carro branco, nada piora.
+vec2 mfwd(vec2 pb, vec2 m, float zx, vec2 s, float k, int RW, int RH) {
+	ivec2 lim = ivec2(RW - 1, RH - 1);
+	float best = -1.0; vec2 bm = m;
+	for (int i = 0; i < 24; i++) {
+		float dist = i < 8 ? PXS(16.0) : (i < 16 ? PXS(48.0) : PXS(128.0)); int j = i & 7;
+		vec2 u = j == 0 ? vec2(1.0, 0.0) : j == 1 ? vec2(-1.0, 0.0) : j == 2 ? vec2(0.0, 1.0) : j == 3 ? vec2(0.0, -1.0) :
+		         j == 4 ? vec2(0.7, 0.7) : j == 5 ? vec2(-0.7, -0.7) : j == 6 ? vec2(0.7, -0.7) : vec2(-0.7, 0.7);
+		vec2 c = mraw(pb + u * dist, s, RW, RH, k); float lc = length(c), tc = PXS(3.0) + 0.25 * lc;
+		if (lc <= PXS(8.0) || length(c - m) <= tc) continue;
+		vec2 pp = pb - 0.5 * c;
+		float zp = texelFetch(dpt, clamp(ivec2(round((pp + 0.5) * s - 0.5)), ivec2(0), lim), 0).x;
+		if (zp > zx * 1.05 && zp > best && length(mraw(pp, s, RW, RH, k) - c) < tc) { best = zp; bm = c; }
+	}
+	return bm;
+}
+// (30r, Viagens: "vetor que se confirma") a 2a busca (meio passo para tras) caiu em algo BEM MAIS PERTO (a personagem que a
+// camera segue) e trouxe um vetor quase zero para o fundo colado nela: faixa parada na arvore (aura). Recusa so se o vetor
+// novo e < metade do primeiro, a profundidade de onde ele veio e > 1,3x a do pixel e ele nao se confirma num 3x3 (passo 3 px)
+// em volta de onde aponta. Recusado: fica o primeiro vetor (o wbg sai 1 e o fundo vem do N). Bancada aura2.py / cons_cmp.py.
+vec2 mconf(vec2 pb, vec2 r, vec2 r2, vec2 m1, vec2 m, vec2 s, float k, int RW, int RH) {
+	float l1 = length(m1), l2 = length(m);
+	if (!(l2 < 0.5 * l1)) return m;
+	ivec2 lim = ivec2(RW - 1, RH - 1);
+	// (09/12, 30z7) zs = profundidade de ONDE o vetor novo veio (o mais perto do 3x3 em r2, gbd do mnear(r2) logo antes), nao a do
+	// texel central: a 2a busca caindo a 1 texel da silhueta trazia o vetor do cabelo/braco com o centro ainda no fundo -> nao recusava
+	// -> linha pontilhada em volta da personagem. Bancada crop30.py (recorte nativo) CONSZ=1: some no ombro, poste, placa.
+	float zs = gbd, zx = texelFetch(dpt, clamp(ivec2(round(r)), ivec2(0), lim), 0).x;
+	if (!(zs > zx * 1.3)) return m;
+	float tol = PXS(3.0) + 0.25 * l2;
+	for (int j = 0; j < 9; j++) {
+		vec2 q = pb - 0.5 * m + vec2(float(j % 3 - 1), float(j / 3 - 1)) * PXS(3.0);
+		if (length(mnear((q + 0.5) * s - 0.5, RW, RH) * k / s - m) < tol) return m;
+	}
+	return m1;
+}
+#if defined(NOPV) || defined(GATE_FULL)
+// (RC19, cnt_leve) grupo 8x8 longe do contador/menu: nenhuma leitura de cor de nenhum pixel do grupo cai onde PVA/PVI mudam algo.
+// Alcance das leituras (do po do pixel): s4p/s4q/box4/lb9/PVF em po +- t*h (h = m/2, t <= 1 pelo tlim), po +- t*ho, po +- vcar/2,
+// po +- vnpc/2 (m pode virar vcar/vnpc no laco da camada), mais deslocamentos fixos de ate 3,5 px por eixo (lb9: 3 px + 0,5; box4p/
+// bqi: 4 px; +0,5 do centro do texel) -> |d| <= 5. O m do pixel vem do bloco (DA.x) ou do liso ml, que so entra se
+// |ml - m| < PXS(1.5) + 0.05|m|. Logo alcance <= max(0.5*(1.05|m|+1.5), |ho|, |vcar|/2, |vnpc|/2) + 5 nos 2x2 blocos 4x4 do grupo;
+// margem usada +8. Regioes com caminho pv: caixa do menu/cartao (pv_in +4, lpz_cnt +8) e area do contador (x0-4 .. x0+1028, y < 932)
+// + 9. Mapa com zoom (pan) e minimapa giram a amostra para qualquer lugar: grupo completo. Inf/NaN: nenhum teste passa = completa.
+bool cnt_far() {
+	if (ext.e[31] == 0x50414E31u) return false;
+	vec2 w0 = vec2(gl_WorkGroupID.xy * 8u), w1 = w0 + 8.0;
+	if (ext.e[27] == 0x4D4D4150u && w1.x > float(OPX(84)) && w0.x < float(OPX(648)) && w1.y > float(OPX(1772)) && w0.y < float(OPX(2078))) return false;
+	float rv = 0.0;
+	ivec2 b0 = ivec2(gl_WorkGroupID.xy * 2u);
+	for (int j = 0; j < 4; j++) { ivec2 b = min(b0 + ivec2(j & 1, j >> 1), ivec2(OQ4W - 1, OQ4H - 1));
+		uvec4 A = LDA(b.y * OQ4W + b.x); uvec2 B = LDB(b.y * OQ4W + b.x);
+		rv = max(rv, max(max(0.5 * (1.05 * length(unpackHalf2x16(A.x)) + PXS(1.5)), length(unpackHalf2x16(A.y))), 0.5 * max(length(unpackHalf2x16(B.x)), length(unpackHalf2x16(B.y))))); }
+	float R = rv + 8.0;
+	if (!(R < 8192.0)) return false;
+	vec2 a0 = w0 - R, a1 = w1 + R;
+	for (uint v = 0u; v < 2u; v++) { uint fl = ext.e[1000u + 2u * v];
+		if ((fl & 2u) != 0u) { vec4 bx = vec4(pv_box(v)) + vec4(-13.0, -13.0, 13.0, 13.0);
+			if (!(a1.x <= bx.x || a0.x >= bx.z || a1.y <= bx.y || a0.y >= bx.w)) return false; }
+		if ((fl & 1u) != 0u) { float x0 = float(ext.e[1001u + 2u * v]);
+			if (!(a1.x <= x0 - 13.0 || a0.x >= x0 + 1037.0 || a0.y >= 941.0)) return false; }
+		if ((fl & ~3u) != 0u) return false; }
+	return true;
+}
+#endif
+void main() {
+	ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+	if (o.x >= OUT_W + min(pc.EW, 0) || o.y >= OUT_H) return;
+#if defined(NOPV) || defined(GATE_FULL)
+	// (TEST81) sem contador/menu: a leve (NOPV); com: a completa. (RC19, cnt_leve: EXT 36 = 'CNT1') com contador/menu, a leve tambem
+	// roda nos grupos 8x8 longe deles (cnt_far, o mesmo teste nas duas variantes: uma roda, a outra sai).
+	bool lean = (ext.e[1000] | ext.e[1002]) == 0u || (ext.e[36] == 0x434E5431u && cnt_far());
+#ifdef NOPV
+	if (!lean) return;
+#else
+	if (lean) return;
+#endif
+#endif
+	PV_C = texelFetch(curt, o, 0);   // (66)
+#ifndef NOPV
+	PVA = pv_any(); PVI = ((ext.e[1000] | ext.e[1002]) & 3u) != 0u;   // (75) pv_in so da true com o bit 1 ou 2 de uma vaga
+#endif
+	if (ui.w[408] == 0u || ui.w[407] != 4u) return;
+	if (ext.e[40] == 0x4C505A31u && uintBitsToFloat(ext.e[21]) >= 0.5) return;
+	int RW = max(int(ext.e[0]), 1), RH = max(int(ext.e[1]), 1);
+	bool still = ext.e[2] < uint(RW * RH) / 4000u || nlixo() * 200u > uint(max(RW / 4, 1) * max(RH / 4, 1));   // (49) vetores com lixo = como parado (copia o N+1, sem chuviscado)
+	bool mm = ext.e[27] == 0x4D4D4150u;
+	bool pan = ext.e[31] == 0x50414E31u;
+	vec2 po = vec2(o);
+	vec3 c0 = PVA ? pv_fix(true, o).rgb : PV_C.rgb; vec4 u = UITF(o);
+	if (lpz_cnt(o)) { imageStore(outi, o, vec4(c0, 1.0)); return; }   // (61) o cartao e a borda dele: o real N+1 (que ja tem o cartao); antes ficava o que sobrou de quadros velhos (rastro)
+	if (ui.w[0] != 0u && ui.w[2] != 0u && o.x >= OPX(2570) && o.x < OPX(2570) + OPX(1200) && o.y >= OPX(340) && o.y < OPX(340) + OPX(1464)) { imageStore(outi, o, vec4(c0, 1.0)); return; }   // (71) menu resumido: o N+1 (ja com o painel), igual ao real; antes ficava o resto do quadro velho + o painel misturado de novo (piscava em volta)
+	CBO = uintBitsToFloat(ext.e[103]) >= 0.5;
+	if (CBO) { CBW = textureLod(sampler2D(dmt, samp), (po + 0.5) / OS, 0.0).z; if (CBW <= 0.0) return; }
+	if (ui.w[422] == 0x43555431u && faixas(RW, RH)) { OUTW(o, vec4(c0, 1.0)); return; }   // (RC21) so com as faixas pretas da cutscene na tela   // (RC19, corte_cam) scene cut in this pair (vg_sync_gate, game camera): N+1 whole, like still
+	if (still && pan) {   // (65) mapa com zoom: N+1 amostrado em RC + S^1/2 (p - RC - tA) + t (S = zoom x giro do vg_sync_pan)
+		float pth = 0.5 * uintBitsToFloat(ext.e[28]), pcs = cos(pth), psn = sin(pth); vec2 t = vec2(uintBitsToFloat(ext.e[29]), uintBitsToFloat(ext.e[30]));
+		float kz = 1.0 + uintBitsToFloat(ext.e[7]), kh = sqrt(max(kz, 0.5)); vec2 tA = abs(kz - 1.0) > 1e-4 ? t * (kh - 1.0) / (kz - 1.0) : 0.5 * t;
+		vec2 d = po - vec2(OUT_W / 2, OUT_H / 2) - tA;
+		vec3 cm = s4q(kh * vec2(pcs * d.x - psn * d.y, psn * d.x + pcs * d.y) + vec2(OUT_W / 2, OUT_H / 2) + t);
+		// parado (abas, legenda, cursor): igual no lugar E com desenho em volta (4 vizinhos a 3 px). Liso nao decide (riscos na bancada)
+		if (maxc(abs(c0 - PVF(o, 0).rgb)) < 3.0 / 255.0) { float l0 = dot(c0, vec3(0.299, 0.587, 0.114)), gr = 0.0;
+			for (int j = 0; j < 4; j++) { ivec2 q = clamp(o + ivec2(j == 0 ? PXI(3) : (j == 1 ? -PXI(3) : 0), j == 2 ? PXI(3) : (j == 3 ? -PXI(3) : 0)), ivec2(0), ivec2(OUT_W - 1, OUT_H - 1));
+				gr = max(gr, abs(dot(texelFetch(curt, q, 0).rgb, vec3(0.299, 0.587, 0.114)) - l0)); }
+			if (gr > 0.06) cm = c0; }
+		OUTW(o, vec4(cm, 1.0)); return;
+	}
+#if OUT_W != 3840
+	if (!pan && MM30(o)) { OUTW(o, vec4(c0, 1.0)); return; }   // (RC5) minimap at 30 at the smaller outputs: the real N+1 (it trailed at native 1080p)
+#endif
+	if (mm && o.x >= OPX(84) && o.x < OPX(648) && o.y >= OPX(1772) && o.y < OPX(2078)) {
+		float th = 0.5 * uintBitsToFloat(ext.e[24]); vec2 t = 0.5 * vec2(uintBitsToFloat(ext.e[25]), uintBitsToFloat(ext.e[26]));
+		vec2 d = po - (0.5 * vec2(OPX(84) + OPX(648), OPX(1772) + OPX(2078))); float cs = cos(th), sn = sin(th);
+		vec3 cm = s4q(vec2(cs * d.x - sn * d.y, sn * d.x + cs * d.y) + (0.5 * vec2(OPX(84) + OPX(648), OPX(1772) + OPX(2078))) + t);
+		if (maxc(abs(c0 - PVF(o, 0).rgb)) < 8.0 / 255.0) cm = c0;
+		OUTW(o, vec4(cm, 1.0)); return;
+	}
+	vec4 hq0 = texelFetch(hdt, clamp(o / 16, ivec2(0), ivec2(OQ16W - 1, OQ16H - 1)), 0); bool hm = hq0.b > 0.5;
+	// (RC20, texto_fix) EXT 38 = 'TXF1': the game's HUD pixel always comes whole from N+1, also in the blocks marked "moves with the
+	// world" (aviso/texto preso ao carro: interpolado pelo vetor do fundo + mistura com o N = letras de duas posicoes)
+	bool txf = ext.e[38] == 0x54584631u || ext.e[38] == 0x54584632u;   // 1 ou 2 (o 2 leva o aviso ao meio no cb_ic)
+	if ((max(u.a, maxc(u.rgb)) >= 0.02 && (!hm || txf)) || still) { OUTW(o, vec4(c0, 1.0)); return; }
+	vec2 s = vec2(RW, RH) / OS;
+	float k = float(RW) / float(pc.EW);
+	ivec2 bi = o / 4;
+	uvec4 DA = LDA(bi.y * OQ4W + bi.x);
+	vec2 m = unpackHalf2x16(DA.x), ho = unpackHalf2x16(DA.y), wa = unpackHalf2x16(DA.z), hg = unpackHalf2x16(DA.w);
+	float wh = abs(wa.x); bool oka = wa.x > 0.0; float ha = wa.y, hbq = hg.x, gcar = hg.y;
+	vec2 vcar = vec2(0.0), vnpc = vec2(0.0); bool vdl = false;   // lidos so quando a sombra dos carros precisa
+	// (32) VETOR LISO ENTRE BLOCOS: 1 leitura bilinear do m dos 4 blocos; se ficou perto do m do bloco (mesma superficie: chao,
+	// parede), usa o liso (sem degrau de 4 px); se nao (borda de objeto), fica o do bloco.
+	{ vec2 ml = textureLod(sampler2D(dmt, samp), (po + 0.5) / vec2(OUT_W, OUT_H), 0.0).xy; if (length(ml - m) < PXS(MLT) + 0.05 * length(m)) m = ml; }
+	vec2 h = 0.5 * m;
+	// (12/12, 48) SOMBRA HERDA O VETOR (chave "camada", EXT 100; 1 = ligado). O vetor do jogo e exato na lataria, mas a sombra no
+	// chao e o fundo atras do carro carregam o vetor do asfalto. So perto de um carro com outro vetor (vcar/vnpc do bloco): se o
+	// N+1 e o N levados ao meio pelo vetor proprio discordam e o vetor do carro os faz casar, o pixel anda com o carro.
+	// Bancada v2/camada/viz2.py (12/12): sombra/roda da picape, manchas do carro de frente e roda da moto corrigidas; caminhao igual.
+	if (uintBitsToFloat(ext.e[100]) >= 0.5) {
+		if (!vdl) { vdl = true; uvec2 DB = LDB(bi.y * OQ4W + bi.x); vcar = unpackHalf2x16(DB.x); vnpc = unpackHalf2x16(DB.y); }
+		// (48b) so o vnpc: vem de um ponto MAIS PERTO que este (o carro na frente do chao/fundo). O vcar (o maior vetor do redor) pegava a
+		// propria lataria/roda/vidro do carro -> vidro branco e roda quebrada na bancada (eqcam 70).
+		bool c1 = false, c2 = length(vnpc - m) > PXS(8.0) && length(vnpc) > PXS(8.0);
+		// (48c) so na parte de baixo da caixa de um carro do detector (sombra e chao colado), +-48 px dos lados, ate 64 px abaixo:
+		// poste/torre/copa acima do carro nao mudam (bancada eqcam 63: a camera andando mexia no cenario perto da caixa)
+		if (c2) { bool cx = false;
+			[[dont_unroll]] for (uint kc = 0u; kc < min(rg.r[7], 8u) && !cx; kc++) { uint o = 64u + 16u * kc;
+				vec4 bx = 4.0 * vec4(uintBitsToFloat(rg.r[o + 7u]), uintBitsToFloat(rg.r[o + 8u]), uintBitsToFloat(rg.r[o + 9u]) + 1.0, uintBitsToFloat(rg.r[o + 10u]) + 1.0);
+				cx = po.x >= bx.x - PXS(48.0) && po.x <= bx.z + PXS(48.0) && po.y >= mix(bx.y, bx.w, 0.4) && po.y <= bx.w + PXS(64.0); }
+			c2 = cx; }
+		if (c1 || c2) {   // laco sem desenrolar: 3 vetores (proprio, vcar, vnpc) x 3 leituras a +-3 px -> codigo pequeno
+			float eo = 0.0, eb = 0.0; vec2 best = m;
+			[[dont_unroll]] for (int j = 0; j < 3; j++) {
+				if ((j == 1 && !c1) || (j == 2 && !c2)) continue;
+				vec2 v = j == 0 ? m : (j == 1 ? vcar : vnpc), hv = 0.5 * v; vec3 dd = vec3(0.0);
+				[[dont_unroll]] for (int t = -1; t <= 1; t++) { vec2 d = vec2(PXS(3.0) * float(t), 0.0); dd += abs(s4q(po - hv + d) - s4p(po + hv + d)); }
+				float ev = dot(dd, vec3(1.0 / 3.0));
+				if (j == 0) { eo = ev; eb = eo * 0.6 - 0.03; if (eo <= 0.15) break; }
+				else if (ev < eb) { eb = ev; best = v; }
+			}
+			m = best; h = 0.5 * m;
+		}
+	}
+	vec2 dsc = vec2(1.0 / 4.0, 1.0 / 4.0), dof = vec2(0.5 - 1.5 / 4.0);
+	float z = (ui.w[501] & 1u) != 0u ? hq0.g : 0.0;
+	const bool bic = false;
+	vec4 dwa = textureLod(sampler2D(dct, samp), (po * dsc + dof) / vec2(OQ4W, OQ4H), 0.0);
+	vec2 qc = po - min(tlim(po.x, h.x, OS.x), tlim(po.y, h.y, OS.y)) * h; vec3 ca = s4q(qc);
+	// (RC20, texto_fix) the samples would bring a copy of the moving text: N+1 at qc, N at po + h (and the N in place, mistura),
+	// where the N text sits at its N+1 position + m. Only HUD of the "moves with the world" blocks: fixed HUD keeps the old rules.
+#ifdef MEIO   // (RC25 meio_leve 16) no HUD block of this frame moves with the world (UI 464 = this frame's stamp, written by hudd3): hmovd is false everywhere
+	if (txf && ui.w[464] == ui.w[402]) {
+#else
+	if (txf) {
+#endif
+		vec2 qn0 = po + min(tlim(po.x, -h.x, OS.x), tlim(po.y, -h.y, OS.y)) * h;
+		if ((hudat(qc) && hmovd(qc)) || (hudat(qn0 - m) && hmovd(qn0 - m)) || (hudat(po - m) && hmovd(po - m))) { OUTW(o, vec4(c0, 1.0)); return; } }
+	// amostra do N+1 caiu na caixa do contador/menu: usa o N em po + h (antes ficava o N+1 parado = bloco ao lado do contador no giro)
+	if (uintBitsToFloat(ext.e[102]) >= 0.5 && (ext.e[1000u + 2u * pv_sc()] & 2u) != 0u && pv_mk(pv_sc(), ivec2(floor(qc)))) {
+		vec2 qn2 = po + min(tlim(po.x, -h.x, OS.x), tlim(po.y, -h.y, OS.y)) * h;
+		if (!pv_mk(pv_sc() ^ 1u, ivec2(floor(qn2)))) ca = s4p(qn2);
+	}
+	{ float hn = dwa.b > 0.0 ? hbq : 0.0; dwa.b *= 1.0 - hn; dwa.r = max(dwa.r, dwa.b); }
+	{ float hw = dwa.r > 0.0 ? hbq : 0.0; dwa.r *= 1.0 - hw; }
+	float hb = ha > 0.0 ? hbq : 0.0;
+	vec3 cna = vec3(0.0);
+	if (dwa.r > 0.0 || ha > 0.0) { vec2 qn = po + min(tlim(po.x, -h.x, OS.x), tlim(po.y, -h.y, OS.y)) * h; cna = s4p(qn); }
+	float lgt = 0.0;
+	bool shg = ext.e[40] == 0x4C505A31u && uintBitsToFloat(ext.e[45]) > 0.5;
+		float wbg = dwa.r, w0 = dwa.g * (1.0 - dwa.b);
+		vec3 c = ca;
+		vec2 bqi = po + min(tlim(po.x, -h.x, OS.x), tlim(po.y, -h.y, OS.y)) * h;
+		vec3 cn = (wbg > 0.0 || ha > 0.0) ? cna : vec3(0.0);
+		// (30y) BLURZINHO (pedido do usuario): onde o meio troca de fonte ou fica no meio-termo (a do DECB) as fontes sao lidas com
+		// 4 toques +-0,75 px (sigma ~0,9 px) -> quebra de copa, fumaca e mao em movimento ficam macias; area limpa nao muda.
+		vec3 c0i = c0;
+		// (RC9: every output size; RC8: native only) tune "mistura" (EXT[216], 0..1, live): where the middle falls back to the real N+1 in place (unsure/still weight w0,
+		// disocclusion occ, the HUD-side fallbacks) it takes instead a blend of N and N+1 (as Lossless does): unsure areas read as
+		// motion, not 30 fps islands. 0 = as before. HUD, minimap-at-30, counter and menu pixels already left above; the player's
+		// box (blur_prota, EXT[215]) keeps the real one.
+#ifdef MEIO   // (RC25) c0i only enters where one of these weights is above 0
+		bool nci = ha > 0.0 || wbg > 0.0 || w0 > 0.0 || z > 0.0;
+		if (nci)
+#endif
+		{ float MI = ext.e[40] == 0x4C505A31u ? clamp(uintBitsToFloat(ext.e[216]), 0.0, 1.0) : 0.0;
+		  if (MI > 0.0) { bool pr = false;
+			if (ext.e[215] != 0u) [[dont_unroll]] for (uint kc = 0u; kc < min(rg.r[7], 8u) && !pr; kc++) { uint ob = 64u + 16u * kc;
+				vec4 bx = vec4(uintBitsToFloat(rg.r[ob + 7u]), uintBitsToFloat(rg.r[ob + 8u]), uintBitsToFloat(rg.r[ob + 9u]), uintBitsToFloat(rg.r[ob + 10u]));
+				pr = bx.w - bx.y + 1.0 >= 0.25 * float(OQ4H) && bx.w >= 0.75 * float(OQ4H) && bx.z >= 0.3 * float(OQ4W) && bx.x <= 0.7 * float(OQ4W)
+				     && po.x >= 4.0 * bx.x && po.x <= 4.0 * bx.z + 4.0 && po.y >= 4.0 * bx.y && po.y <= 4.0 * bx.w + 4.0; }
+			if (!pr) c0i = mix(c0, 0.5 * (texelFetch(prevt, o, 0).rgb + c0), MI); } }
+		float ub = dwa.a;
+		if (ub > 0.01) {
+			vec2 qa = po - min(tlim(po.x, h.x, OS.x), tlim(po.y, h.y, OS.y)) * h;
+			vec3 cb = vec3(0.0), nb = vec3(0.0), zb = vec3(0.0);
+			bool un = wbg > 0.0 || ha > 0.0;
+			for (int j = 0; j < 4; j++) { vec2 d = vec2((j & 1) != 0 ? 0.75 : -0.75, (j & 2) != 0 ? 0.75 : -0.75);
+				cb += s4q(qa + d);
+#ifdef MEIO
+				if (nci)
+#endif
+				zb += s4q(po + d); if (un) nb += s4p(bqi + d); }
+			c = mix(c, 0.25 * cb, ub); c0i = mix(c0i, 0.25 * zb, ub); if (un) cn = mix(cn, 0.25 * nb, ub);
+		}
+		// (30p) SOMBRA EXTRA NA BORDA DO MAPA: perto do HUD o cn (N empurrado pelo vetor) traz a sombra que anda com a camera
+		// (carro seguido) para fora do lugar. Se o lugar nao mudou de luz entre N e N+1 e o cn chega com outra luz, fica o N+1
+		// do lugar. Media de 5 leituras (cruz de 4 px). Bancada bench/sync/mapsh.py: faixa escura some, nada piora.
+		if (ha > 0.0) {
+			vec3 p1 = s4q(po) + s4q(po + vec2(PXS(4.0), 0.0)) + s4q(po - vec2(PXS(4.0), 0.0)) + s4q(po + vec2(0.0, PXS(4.0))) + s4q(po - vec2(0.0, PXS(4.0)));
+			vec3 pn = s4p(po) + s4p(po + vec2(PXS(4.0), 0.0)) + s4p(po - vec2(PXS(4.0), 0.0)) + s4p(po + vec2(0.0, PXS(4.0))) + s4p(po - vec2(0.0, PXS(4.0)));
+			vec3 qn = cna + s4p(bqi + vec2(PXS(4.0), 0.0)) + s4p(bqi - vec2(PXS(4.0), 0.0)) + s4p(bqi + vec2(0.0, PXS(4.0))) + s4p(bqi - vec2(0.0, PXS(4.0)));
+			float l1 = maxc(p1) * 0.2, dcn = abs(maxc(qn) * 0.2 - l1), dpl = abs(maxc(pn) * 0.2 - l1);
+			cn = mix(cn, c0i, clamp((dcn - dpl - 0.04) / 0.04, 0.0, 1.0));
+		}
+		// (09/12, 30z6) VAO ESTREITO (entre as pernas, dentro do braco na cintura): o fundo anda mais que a largura do vao, entao o N
+		// de onde ele viria (bqi) tambem e da personagem parada -> colava a outra perna/o antebraco (mancha). Se o vetor do N+1 em bqi
+		// nao e o do fundo E o N+1 aqui e o proprio fundo (mesmo vetor), o vao como esta no N+1. Carro que passa: o N+1 aqui e o carro
+		// -> nada muda. Bancada win30.py (0046, 4K/2) WBGO=1 WBGO2=1: perna 18 e braco 14 limpos; carro 13 e caminhao 24 iguais a 30y.
+		bool FULL = (ui.w[11] & 1u) == 0u;   // (75) o vetor cru do pixel e lido sempre no XRS completo (sombra do carro): 1 leitura so
+#ifdef MEIO   // (RC25) the raw vector of the pixel is only used with one of these (31b: both |m| and it below 3 px)
+		vec2 MRP = FULL && (wbg > 0.0 || w0 > 0.01 || length(m) < PXS(3.0)) ? mraw(po, s, RW, RH, k) : vec2(0.0);
+#else
+		vec2 MRP = FULL ? mraw(po, s, RW, RH, k) : vec2(0.0);
+#endif
+		if (wbg > 0.0) {
+			float Lh = length(m), tlh = PXS(3.0) + 0.25 * Lh;
+			float occ = clamp(length(mraw(bqi, s, RW, RH, k) - m) / tlh - 1.0, 0.0, 1.0);
+			vec3 cw = cn;   // so no fundo do N (wbg); a troca do HUD (ha) continua com o cn de antes
+			if (occ > 0.0 && length((FULL ? MRP : mraw(po, s, RW, RH, k)) - m) < tlh) cw = mix(cn, c0i, occ);
+			c = mix(c, cw, wbg);
+		}
+		if (wh > 0.0) c = mix(c, oka ? s4q(po - min(tlim(po.x, ho.x, OS.x), tlim(po.y, ho.y, OS.y)) * ho)
+		                            : s4p(po + min(tlim(po.x, -ho.x, OS.x), tlim(po.y, -ho.y, OS.y)) * ho), wh);
+		if (ha > 0.0) {   // a cena atras do HUD so existe no N
+			float wa = 1.0 - ha, wb = ha * (1.0 - hb), sw = wa + wb;
+			c = sw > 1e-3 ? (wa * c + wb * cn) / sw : c0i;
+		}
+		// (08/12, 30z) PARADO COMO RAZAO DE LUZ: antes trocava pela cor do N+1 no lugar (c0i). Em lataria lisa que anda (cor quase igual
+		// no mesmo pixel, brilho parado na tela) o w0 ligava e o N+1 parado entrava por cima do carro que andou: texto, emenda e roda
+		// em dobro (fantasma do que passa com a camera parada). Agora o detalhe anda com o objeto e so a luz larga fica no lugar:
+		// c * luz(N+1 aqui) / luz(N+1 de onde c veio). Sombra parada do carro seguido igual (bancada blk.py W0LPM=3, cap_0812 + sync28o).
+		// (08/12) A RAZAO SO NO MESMO OBJETO QUE ANDA DE VERDADE: vetor do bloco > 12 px e o vetor bruto aqui e na origem iguais a ele.
+		// Fora disso (personagem que a camera segue, borda de objeto, parado) fica a regra da 30y. Bancada: personagem igual a 30y
+		// (cap_0812 55/57), roda/texto do carro que passa corrigidos (13/43), sombra parada igual (sync28o 3). eb8d deixava borda no cabelo.
+		bool rz = false;
+		if (w0 > 0.01) {
+			vec2 qo = po - min(tlim(po.x, h.x, OS.x), tlim(po.y, h.y, OS.y)) * h;
+			float Lm = length(m), tl = PXS(3.0) + 0.25 * Lm;
+			// (08/12, depois da eb44: fantasma no vao do braco na cintura com a camera girando) SO COM A CAMERA PARADA: 16 pontos
+			// fixos da tela (20/40/60/80%), no maximo 6 andando > 6 px. Camera girando/seguindo = regra da 30y exata. Bancada: carro
+			// que passa (13: 1 de 16, 43: 3 de 16) continua corrigido; camera andando (24/52/55/57/59: 15-16 de 16) = 30y.
+			bool cst = false;
+			if ((ui.w[11] & 1u) == 0u && Lm > PXS(12.0) && length(mraw(qo, s, RW, RH, k) - m) < tl && length(MRP - m) < tl) {
+				int nm = 0;
+				for (int j = 0; j < 16; j++) nm += int(rg.r[16 + j]);   // (31y2) 1 vez por quadro no rg_cpp (antes: 16 leituras por pixel)
+				cst = nm <= 6;
+			}
+			if (cst) {
+				float sp0, sp1;
+				vec3 rr = (lb9(po, sp0) + 0.02) / (lb9(qo, sp1) + 0.02), lr = abs(log2(rr));
+				float kr = clamp(1.5 - 2.5 * max(lr.r, max(lr.g, lr.b)), 0.0, 1.0);
+				vec3 alt = mix(c0i, c * clamp(rr, vec3(0.5), vec3(2.0)), kr);
+				// (08/12, a194 -> contorno claro) caixa da luz em cima de borda E o N+1 e o N levados ao meio discordam (o movimento
+				// esta errado ali: copa/cabelo contra o ceu girando a camera) -> regra da 30y (N+1 no lugar). Letra do carro que passa
+				// (movimento certo) continua andando com o carro. Bancada blk.py KEM=4 KE=.05 KT=.03: contorno da palmeira (cap 57)
+				// some como na 30y, texto/roda do carro (13/43) e personagem (55) iguais a a194.
+				float er = maxc(abs(ca - ((wbg > 0.0 || ha > 0.0) ? cna : s4p(bqi))));
+				float ge = clamp((max(sp0, sp1) - 0.05) / 0.05, 0.0, 1.0) * clamp((er - 0.03) / 0.03, 0.0, 1.0);
+				// (09/12, 31d) RODA GIRANDO: o vetor tambem e o mesmo no lado do N (bqi) -> mesmo objeto rigido nos 3 pontos; a discordancia
+				// N/N+1 e o giro do aro, nao movimento errado. Nao volta ao N+1 parado (quebrava a roda em pedacos). Sombra sobre o carro
+				// (razao de luz) continua. Bancada crop30/y30 RIG2=1 (cap_0912g 14/28: roda do caminhao limpa).
+				if (length(mraw(bqi, s, RW, RH, k) - m) < tl) ge = 0.0;
+				c = mix(c, mix(alt, c0i, ge), w0); rz = true;
+			}
+		}
+		if (!rz) c = mix(c, c0i, w0);
+		// (09/12, 31b) SOMBRA DO CARRO NO CHAO PARADO: a sombra anda com o carro, mas o vetor do chao e parado -> o parado copiava a
+		// sombra do N+1 (a faixa escura embaixo do carro pulava a 30). Chao parado (vetor < ~3 px aqui e no bloco), nao e ceu, mesma
+		// superficie no N e no N+1 (profundidade < 3%), so o brilho muda (cor igual, cruz de 5 leituras a 2 px) -> media N/N+1, o meio
+		// certo de uma troca de luz. Bancada y30.py SHB=1 (cap_0912i 28/7/47: copia do N+1 ~64% -> ~35%; cap_0812b 55/57/43 iguais).
+		if ((ui.w[11] & 1u) == 0u) {   // (62b) XRS LEVE: sem a sombra do carro no chao parado (31b/31h)
+			float Lr = length(MRP);
+			float st = clamp(1.0 - (max(length(m), Lr) - PXS(1.5)) / PXS(1.5), 0.0, 1.0);
+			if (st > 0.0) {
+				ivec2 g = clamp(ivec2(round((po + 0.5) * s - 0.5)), ivec2(0), ivec2(RW - 1, RH - 1));
+				float z1 = texelFetch(dpt, g, 0).x, z0 = texelFetch(pdht, min(g / 2, textureSize(pdht, 0) - 1), 0)   /* (49) universal: o PDH tem o tamanho da metade do jogo */.x;
+				st *= z1 > 1e-5 ? clamp(1.0 - (abs(z1 - z0) / z1 - 0.03) / 0.03, 0.0, 1.0) : 0.0;
+			}
+			if (st > 0.0) {
+				vec3 a1 = vec3(0.0), a0 = vec3(0.0);
+				for (int j = 0; j < 5; j++) { vec2 d = j == 0 ? vec2(0.0) : vec2(j == 1 ? PXS(2.0) : (j == 2 ? -PXS(2.0) : 0.0), j == 3 ? PXS(2.0) : (j == 4 ? -PXS(2.0) : 0.0));
+					a1 += s4q(po + d); a0 += s4p(po + d); }
+				a1 *= 0.2; a0 *= 0.2;
+				float dl = abs(dot(a0 - a1, vec3(1.0 / 3.0)));
+				float ch = maxc(abs(a0 / (a0.r + a0.g + a0.b + 0.03) - a1 / (a1.r + a1.g + a1.b + 0.03)));
+				float ws = st * clamp((dl - 0.03) / 0.03, 0.0, 1.0) * clamp(1.0 - (ch - 0.04) / 0.03, 0.0, 1.0);
+				if (ws > 0.0) {
+					// (10/12, 31h) A SOMBRA ANDA COM O CARRO: a media deixava duas meias-sombras (uma de cada quadro) que ainda pulsavam.
+					// A luz do meio vem do N+1 em x - vc/2 e do N em x + vc/2 (vc = o maior vetor de 24 pontos a 24/48/96 px = o carro
+					// que passa); a textura do chao fica a do N+1 no lugar, so a luz muda. Sem carro perto: a media de antes.
+					// Bancada y30.py SHM=1 (cap_0912i 28/7: sombra do tanque uma so, borda no meio do caminho; marca no chao nitida).
+					vec3 avg = 0.5 * (PVF(o, 0).rgb + c0);
+					if (!vdl) { vdl = true; uvec2 DB = LDB(bi.y * OQ4W + bi.x); vcar = unpackHalf2x16(DB.x); vnpc = unpackHalf2x16(DB.y); }
+					float car = clamp((length(vcar) - PXS(8.0)) / PXS(8.0), 0.0, 1.0);
+					vec3 tgt = avg;
+					if (car > 0.0) {
+						vec3 l1 = vec3(0.0), l0 = vec3(0.0);
+						for (int j = 0; j < 5; j++) { vec2 d = j == 0 ? vec2(0.0) : vec2(j == 1 ? PXS(2.0) : (j == 2 ? -PXS(2.0) : 0.0), j == 3 ? PXS(2.0) : (j == 4 ? -PXS(2.0) : 0.0));
+							l1 += s4q(po - 0.5 * vcar + d); l0 += s4p(po + 0.5 * vcar + d); }
+						float lm = 0.1 * dot(l1 + l0, vec3(1.0 / 3.0)), lh = dot(a1, vec3(1.0 / 3.0));
+						tgt = mix(avg, c0 * clamp((lm + 0.02) / (lh + 0.02), 0.25, 4.0), car);
+					}
+					c = mix(c, tgt, ws);
+				}
+			}
+		}
+		// (10/12, 31k) SOMBRA DO NPC COM O CHAO ANDANDO (camera mexendo): o chao anda com h, a sombra anda com o carro do NPC (vc = vetor
+		// que mais difere do daqui, 24 pontos a 24/48/96 px, achado 1x por bloco). Onde as duas fontes do meio discordam na luz (cor igual,
+		// mesma superficie): textura = a que o meio trouxe; luz = a do meio do caminho da sombra. Chave "nucleo" (EXT 45; 1 = ligado).
+		// Bancada y30.py SHG=1.
+		if (shg && length(m) > PXS(3.0)) {
+			if (gcar > 0.0) { if (!vdl) { vdl = true; uvec2 DB = LDB(bi.y * OQ4W + bi.x); vcar = unpackHalf2x16(DB.x); vnpc = unpackHalf2x16(DB.y); }
+				vec3 q1 = vec3(0.0), q0 = vec3(0.0), r1 = vec3(0.0), r0 = vec3(0.0);
+				for (int j = 0; j < 5; j++) { vec2 d = j == 0 ? vec2(0.0) : vec2(j == 1 ? PXS(3.0) : (j == 2 ? -PXS(3.0) : 0.0), j == 3 ? PXS(3.0) : (j == 4 ? -PXS(3.0) : 0.0));
+					q1 += s4q(po - h + d); q0 += s4p(po + h + d); }
+				q1 *= 0.2; q0 *= 0.2;
+				float e1 = dot(q1, vec3(1.0 / 3.0)), e0 = dot(q0, vec3(1.0 / 3.0)), dl = abs(e1 - e0);
+				float ch = maxc(abs(q1 / (q1.r + q1.g + q1.b + 0.03) - q0 / (q0.r + q0.g + q0.b + 0.03)));
+				float wg = gcar * clamp((dl - 0.03) / 0.03, 0.0, 1.0) * clamp(1.0 - (ch - 0.04) / 0.03, 0.0, 1.0);
+				float zi = 0.0;   // (75) o 2o bloco (nucleo 2) reusa: so roda se este rodou
+				if (wg > 0.0) {
+					ivec2 lim = ivec2(RW - 1, RH - 1);
+					zi = texelFetch(dpt, clamp(ivec2(round((po + 0.5) * s - 0.5)), ivec2(0), lim), 0).x;
+					float za = texelFetch(dpt, clamp(ivec2(round((po + h + 0.5) * s - 0.5)), ivec2(0), lim), 0).x;
+					float zc = texelFetch(dpt, clamp(ivec2(round((po - h + 0.5) * s - 0.5)), ivec2(0), lim), 0).x;
+					wg *= zi > 1e-5 ? clamp(1.0 - (abs(za - zi) / zi - 0.08) / 0.08, 0.0, 1.0) * clamp(1.0 - (abs(zc - zi) / zi - 0.08) / 0.08, 0.0, 1.0) : 0.0;
+				}
+				if (wg > 0.0) {
+					for (int j = 0; j < 5; j++) { vec2 d = j == 0 ? vec2(0.0) : vec2(j == 1 ? PXS(3.0) : (j == 2 ? -PXS(3.0) : 0.0), j == 3 ? PXS(3.0) : (j == 4 ? -PXS(3.0) : 0.0));
+						r1 += s4q(po - 0.5 * vnpc + d); r0 += s4p(po + 0.5 * vnpc + d); }
+					float lm = 0.1 * dot(r1 + r0, vec3(1.0 / 3.0)), lc = 0.5 * (e1 + e0);
+					if (uintBitsToFloat(ext.e[45]) > 1.5) {   // (71) nucleo 2: a luz vem de UM real so (o N+1 levado pelo carro: sem meia-sombra dupla) e a razao usa a fonte que o meio trouxe
+						float zq = texelFetch(dpt, clamp(ivec2(round((po - 0.5 * vnpc + 0.5) * s - 0.5)), ivec2(0), ivec2(RW - 1, RH - 1)), 0).x;
+						float zi2 = zi;
+						wg *= zi2 > 1e-5 ? clamp(1.0 - (abs(zq - zi2) / zi2 - 0.08) / 0.08, 0.0, 1.0) : 0.0;   // amostra na lataria: fora
+						float lu = dot(c, vec3(1.0 / 3.0));
+						lm = 0.2 * dot(r1, vec3(1.0 / 3.0)); lc = abs(e1 - lu) < abs(e0 - lu) ? e1 : e0; }
+					c = mix(c, c * clamp((lm + 0.02) / (lc + 0.02), 0.5, 2.0), wg);
+				}
+			}
+		}
+		c = mix(c, c0i, z);
+		if (lgt > 0.0) c = mix(c, 0.5 * (PVF(o, 0).rgb + c0), lgt);   // (31g)
+		OUTW(o, vec4(c, 1.0));
+}

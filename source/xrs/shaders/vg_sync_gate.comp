@@ -1,0 +1,68 @@
+// XRS Sync - timing gate. Runs once per frame (a single invocation does the work) and decides whether
+// the interpolation passes can finish before the already queued generated frame reaches the screen.
+// In/out: UI word buffer (GPU timestamps, vsync period, cost budget -> decision and counters).
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// UI words used here:
+// 400 GPU clock at the start of the previous frame's list, 402 GPU clock now
+// 404 A = a vsync timestamp (low 32 bits), 405 T = ticks per flip, 406 budget in ticks
+// 407 mode (0 = off), 408 decision for this frame, 409/410 in-time/late counters, 411 slack
+// 417 minimum slack, 418 second decision (previous generated frame already off screen)
+layout(std430, binding = 0) buffer UI { uint w[]; } ui;
+void main() {
+	if (gl_GlobalInvocationID.x != 0u || gl_GlobalInvocationID.y != 0u) return;
+	uint md = ui.w[407] + uint(min(pc.EW, 0)), T = ui.w[405], A = ui.w[404], bud = ui.w[406];
+	uint ok = 0u, ok2 = 0u, aslot = 0u;
+	if (md != 0u && T > 1000000u && T < 2500000u) {
+		uint d = ui.w[400] - A;   // previous frame, relative to A (low 32 bits)
+		uint base = d - d % T;   // vsync at which the real frame before it was shown
+		uint slot = base + 3u * T;   // flip at which the queued generated frame is shown
+		uint nr = ui.w[402] - A; aslot = slot + A;
+		if (nr - base < 4u * T && nr + bud < slot) ok = 1u;
+		// The frame before can also be rewritten, but only once it has left the screen.
+		ok2 = (ok != 0u && slot - nr + 50000u < T) ? 1u : 0u;
+		ui.w[411] = slot - nr; atomicMin(ui.w[417], (slot - nr) + 0x80000000u);   // raw slack (budget not subtracted)
+	}
+	// (RC21 carga) skip of GPU: the mid list started on time (raw slack >= 0) and still did not fit the budget. A skip with the slack
+	// already negative is the game late (CPU) and does not count for the Adaptive load. Word 419, host reads the difference per second.
+	if (md != 0u && T > 1000000u && T < 2500000u && ok == 0u && int(ui.w[411]) >= 0) ui.w[419] += 1u;
+	// (RC21d, measure only) EVERY mid that ran: did its list end (word 412, still the previous list's) after the vsync that shows its
+	// buffer (word 450 = absolute slot kept by the previous gate, 454 = it ran)? 451 mids counted, 452 ended late, 453 max late (ticks).
+	if (ui.w[454] == 1u) { int ov = int(ui.w[412] - ui.w[450]);
+		if (ov > -8 * int(T) && ov < 2 * int(T)) { ui.w[451] += 1u; if (ov > 0) { ui.w[452] += 1u; ui.w[453] = max(ui.w[453], uint(ov)); } } }
+	ui.w[450] = aslot; ui.w[454] = ok;
+	ui.w[408] = ok; ui.w[418] = ok2;
+	// (RC19, corte_cam) scene cut from the game camera (words 256..271, copied by the blob at the flip: right, forward, up, position,
+	// cell): 422 = 'CUT1' -> gmont shows N+1 whole in this pair. Host word 424: 0 off, 1 the jump seen at the previous gate (the camera
+	// copied at the flip of N+1 is already N+2's), 2 the jump seen now; 425 angle cos limit (float), 426 position limit (float).
+	// History: 432..447 previous camera, 448 its clock, 449 jump pending for the next pair, 423 cut count.
+	uint cm = ui.w[424], cut = 0u;
+	if (md != 0u && cm != 0u) {
+		vec3 r1 = vec3(uintBitsToFloat(ui.w[256]), uintBitsToFloat(ui.w[257]), uintBitsToFloat(ui.w[258]));
+		vec3 f1 = vec3(uintBitsToFloat(ui.w[260]), uintBitsToFloat(ui.w[261]), uintBitsToFloat(ui.w[262]));
+		vec3 p1 = vec3(uintBitsToFloat(ui.w[268]), uintBitsToFloat(ui.w[269]), uintBitsToFloat(ui.w[270]));
+		vec3 r0 = vec3(uintBitsToFloat(ui.w[432]), uintBitsToFloat(ui.w[433]), uintBitsToFloat(ui.w[434]));
+		vec3 f0 = vec3(uintBitsToFloat(ui.w[436]), uintBitsToFloat(ui.w[437]), uintBitsToFloat(ui.w[438]));
+		vec3 p0 = vec3(uintBitsToFloat(ui.w[444]), uintBitsToFloat(ui.w[445]), uintBitsToFloat(ui.w[446]));
+		bool v1 = abs(dot(r1, r1) - 1.0) < 0.02 && abs(dot(f1, f1) - 1.0) < 0.02 && all(lessThan(abs(p1), vec3(1e5)));
+		bool v0 = abs(dot(r0, r0) - 1.0) < 0.02 && abs(dot(f0, f0) - 1.0) < 0.02 && all(lessThan(abs(p0), vec3(1e5)));
+		bool fresh = T > 1000000u && ui.w[402] - ui.w[448] < 4u * T;   // the previous camera is from the previous frame (not from before a pause)
+		float ca = uintBitsToFloat(ui.w[425]), pl = uintBitsToFloat(ui.w[426]);
+		bool same = ui.w[256] == ui.w[432] && ui.w[260] == ui.w[436] && ui.w[268] == ui.w[444];   // the game repeated the camera: no new frame
+		uint jump = 0u;
+		if (v1 && v0 && fresh && !same) {
+			bool rot = min(dot(f0, f1), dot(r0, r1)) < ca;
+			bool mov = ui.w[271] == ui.w[447] && length(p1 - p0) > pl;   // a map cell change moves the local position: then the angle only
+			jump = (rot || mov) ? 1u : 0u;
+		}
+		if (cm == 1u) { cut = ui.w[449]; ui.w[449] = jump; } else cut = jump;   // same camera: jump 0 (the pending one is still this pair's)
+		for (int i = 0; i < 16; i++) ui.w[432 + i] = ui.w[256 + i];
+		ui.w[448] = ui.w[402];   // a repeated camera is still the current one (the game held a frame)
+		if (cut != 0u) ui.w[423] += 1u;
+	}
+	ui.w[422] = cut != 0u ? 0x43555431u : 0u;
+	if (md != 0u) { if (ok != 0u) ui.w[409] += 1u; else ui.w[410] += 1u; }
+}

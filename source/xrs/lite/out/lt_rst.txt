@@ -1,0 +1,104 @@
+ac_compute_device_uuid's output is based on invalid pci bus info.
+shader: MESA_SHADER_COMPUTE
+source_blake3: {0xfeafb389, 0xf4f0887a, 0x8210c98f, 0x6a2616d2, 0xd733cb26, 0xa4f3ca05, 0xb3056533, 0x1398ada1}
+workgroup_size: 8, 8, 1
+num_ssbos: 1
+system_values_read: 0x00000000'00000000'00000800'00000000
+subgroup_size: 0
+bit_sizes_int: 0x21
+separate_shader: true
+writes_memory: true
+decl_var ssbo INTERP_MODE_NONE restrict writeonly EXTB ext (~0, 0, 0)
+decl_function main () (entrypoint)
+
+impl main {
+    block b0:   // preds:
+    32     %0 = @load_scalar_arg_amd (base=2, arg_upper_bound_u32_amd=0)
+    32     %1 = load_const (0xffffffff = -nan = -1 = 4294967295)
+    32     %2 = load_const (0x00000005)
+    32     %3 = load_const (0x00000014 = 20)
+    32     %4 = ubfe %0, %3 (0x14), %2 (0x5)
+    32     %5 = ishl %4, %2 (0x5)
+    32     %6 = @mbcnt_amd (%1 (0xffffffff), %5)
+    32     %7 = load_const (0x00000000)
+    1      %8 = ieq %6, %7 (0x0)
+                // succs: b1 b2
+    if %8 {
+        block b1:   // preds: b0
+        32     %9 = @load_scalar_arg_amd (base=1, arg_upper_bound_u32_amd=0)
+        32    %10 = load_const (0xffff8000 = -32768 = 4294934528)
+        64    %11 = pack_64_2x32_split %9, %10 (0xffff8000)
+        32x4  %12 = @load_smem_amd (%11, %7 (0x0)) (align_mul=1073741824, align_offset=0)
+        32    %13 = load_const (0x0000019c = 412)
+                    @store_ssbo (%7 (0x0), %12, %13 (0x19c)) (wrmask=x, access=writeonly, align_mul=1073741824, align_offset=412)
+                    // succs: b3
+    } else {
+        block b2:  // preds: b0, succs: b3
+    }
+    block b3:  // preds: b1 b2, succs: b4
+    block b4:
+}
+
+After RA:
+ACO shader stage: SW (CS), HW (COMPUTE_SHADER)
+BB0
+/* logical preds: / linear preds: / kind: top-level, branch, */
+	 s2: %15:s[0-1],  s1: %16:s[2],  s1: %17:s[3],  s1: %18:s[4],  v1: %19:v[0],  v1: %20:v[1],  v1: %21:v[2] = p_startpgm
+	 s2: %23:s[0-1],  s1: %22:scc = p_init_scratch %15:s[0-1], %18:s[4]
+	p_logical_start
+	 s1: %5:s[3],  s1: %24:scc = s_bfe_u32 %17:s[3], 0x50014
+	 s1: %6:s[3],  s1: %25:scc = s_lshl_b32 (is16bit)%5:s[3], 5
+	 v1: %7:v[0] = v_mbcnt_lo_u32_b32 -1, %6:s[3]
+	 s1: %9:vcc_lo = v_cmp_eq_i32 0, %7:v[0]
+	p_logical_end
+	 s1: %0:exec_lo = p_parallelcopy %9:vcc_lo
+	p_cbranch_z %0:exec_lo BB2, BB1
+BB1
+/* logical preds: BB0, / linear preds: BB0, / kind: uniform, */
+	p_logical_start
+	 s2: %12:s[2-3] = p_create_vector %16:s[2], 0xffff8000
+	 s4: %13:s[0-3] = s_load_dwordx4 %12:s[2-3], 0
+	 v1: %31:v[0] = p_parallelcopy 0
+	buffer_store_dword %13:s[0-3],  v1: undef, 0, %31:v[0] offset:412 disable_wqm storage:buffer
+	p_logical_end
+	p_branch BB3
+BB2
+/* logical preds: / linear preds: BB0, / kind: uniform, */
+	p_branch BB3
+BB3
+/* logical preds: / linear preds: BB1, BB2, / kind: invert, */
+	 s1: %0:exec_lo,  s1: %32:scc = s_andn2_b32 -1, %0:exec_lo
+	p_cbranch_z %0:exec_lo BB5, BB4
+BB4
+/* logical preds: BB0, / linear preds: BB3, / kind: uniform, */
+	p_logical_start
+	p_logical_end
+	p_branch BB6
+BB5
+/* logical preds: / linear preds: BB3, / kind: uniform, */
+	p_branch BB6
+BB6
+/* logical preds: BB1, BB4, / linear preds: BB4, BB5, / kind: uniform, top-level, merge, */
+	 s1: %0:exec_lo = p_parallelcopy -1
+	p_logical_start
+	p_logical_end
+	s_endpgm
+
+Compute Shader
+disasm:
+BB0:
+	s_bfe_u32 s3, s3, 0x50014                                   ; 9383ff03 00050014
+	s_lshl_b32 s3, s3, 5                                        ; 8f038503
+	v_mbcnt_lo_u32_b32 v0, -1, s3                               ; d7650000 000006c1
+	v_cmpx_eq_i32_e32 0, v0                                     ; 7d240080
+	s_cbranch_execz BB6                                         ; bf880007
+BB1:
+	s_movk_i32 s3, 0x8000                                       ; b0038000
+	s_load_dwordx4 s[0:3], s[2:3], null                         ; f4080001 fa000000
+	v_mov_b32_e32 v0, 0                                         ; 7e000280
+	s_waitcnt lgkmcnt(0)                                        ; bf8cc07f
+	buffer_store_dword v0, off, s[0:3], 0 offset:412            ; e070019c 80000080
+BB6:
+	s_endpgm                                                    ; bf810000
+
+OK pipeline criado

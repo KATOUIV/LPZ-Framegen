@@ -1,0 +1,90 @@
+// XRS Sync - fallback generated frame, shown when the interpolated frame cannot be finished in time.
+// The current frame (N+1) is pushed half a step forward along its own motion vectors (one gather per
+// 2x2 block, no splatting). HUD, overlay and menu pixels stay as in N+1.
+// In: cur frame, motion vectors, depth, game HUD, EXT, UI, HUD proximity map. Out: rgba8 4K frame.
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(binding = 0) uniform sampler samp;
+layout(binding = 1) uniform texture2D curt;   // current frame (N+1), 4K
+layout(binding = 2) uniform texture2D mvt;   // motion vectors of N+1
+layout(binding = 3) uniform texture2D dpt;   // depth of N+1 (reversed Z: larger = nearer)
+layout(binding = 4) uniform texture2D uit;   // game HUD layer
+layout(std430, binding = 5) readonly buffer EXTB { uint e[]; } ext;
+bool lpz_cnt(ivec2 o) {   // LPZ overlay card box (EXT[1012..1015]), with an 8 px margin: these pixels keep the real frame
+	for (uint v = 0u; v < 2u; v++) { uint b1 = ext.e[1013u + 2u * v]; if (b1 == 0u || (ext.e[1000u + 2u * v] & 2u) == 0u) continue; uint b0 = ext.e[1012u + 2u * v];
+		if (o.x >= int(b0 & 0xffffu) - PXI(8) && o.y >= int(b0 >> 16u) - PXI(8) && o.x < int(b1 & 0xffffu) + PXI(8) && o.y < int(b1 >> 16u) + PXI(8)) return true; }
+	return false; }
+layout(binding = 6, rgba8) uniform writeonly image2D outi;   // generated frame (fallback)
+layout(std430, binding = 8) readonly buffer UIB { uint w[]; } ui;   // UI words: 13 = right stick (now | two readings ago << 16), 14 = previous reading
+layout(binding = 7) uniform texture2D hdt;   // vg_sync_hudd of the previous generated frame
+const vec2 OS = vec2(OUT_W, OUT_H);
+// Camera stop: the game shows the stick two readings late. If the stick has already been released
+// or reversed, the push is scaled down so the fallback does not overshoot the next real frame.
+// sgc maps a stick axis to the game's turn-rate curve.
+float sgc(float a) { const float S[7] = float[](0.35, 0.44, 0.56, 0.69, 0.81, 0.94, 1.0); const float G[7] = float[](0.0, 4.5, 14.0, 28.0, 49.0, 94.0, 100.0);
+	float x = abs(a), g = 0.0;
+	if (x > S[0]) { g = G[6]; for (int i = 1; i < 7; i++) if (x <= S[i]) { g = mix(G[i - 1], G[i], (x - S[i - 1]) / (S[i] - S[i - 1])); break; } }
+	return a < 0.0 ? -g : g; }
+vec2 sgv(uint w) { return vec2(sgc((float(w & 255u) - 128.0) / 127.0), sgc((float((w >> 8) & 255u) - 128.0) / 127.0)); }
+float maxc(vec3 v) { return max(v.r, max(v.g, v.b)); }
+// t in [0,1] so that p + t*h goes at most half way to the border [0, W-1]
+float tlim(float p, float h, float W) {
+	if (h < -1e-4) return min(1.0, p / (-2.0 * h));
+	if (h > 1e-4) return min(1.0, (W - 1.0 - p) / (2.0 * h));
+	return 1.0;
+}
+vec2 mnear(vec2 r, int RW, int RH) {   // motion vector of the nearest texel in the 3x3 neighbourhood
+	ivec2 p = clamp(ivec2(round(r)), ivec2(0), ivec2(RW - 1, RH - 1));
+	float bd = -1.0; vec2 bm = vec2(0.0);
+	float dz[9]; for (int j = 0; j < 9; j++) dz[j] = texelFetch(dpt, clamp(p + ivec2(j % 3 - 1, j / 3 - 1), ivec2(0), ivec2(RW - 1, RH - 1)), 0).x;
+	ivec2 bq = ivec2(-1); for (int j = 0; j < 9; j++) if (dz[j] > bd) { bd = dz[j]; bq = clamp(p + ivec2(j % 3 - 1, j / 3 - 1), ivec2(0), ivec2(RW - 1, RH - 1)); }
+	return bq.x < 0 ? bm : texelFetch(mvt, bq, 0).xy;
+}
+void main() {
+	ivec2 ob = 2 * ivec2(gl_GlobalInvocationID.xy);
+	if (ob.x >= OUT_W + min(pc.EW, 0) || ob.y >= OUT_H) return;
+	int RW = max(int(ext.e[0]), 1), RH = max(int(ext.e[1]), 1);
+	bool still = ext.e[2] < uint(RW * RH) / 4000u || pc.EW <= 0;   // static scene (menu/pause)
+	// (RC19 atraso_fix, EXT 37 = 'ATR1') the fallback is the real frame itself: shown on a gate skip and HELD on screen while the game's
+	// next frame is late (the last flip queued stays up), so a skip or a late frame repeats the real one instead of a pushed copy.
+	still = still || ext.e[37] == 0x41545231u;
+	vec3 c0[4]; uint todo = 0u;
+	vec4 uu[4];
+	for (int i = 0; i < 4; i++) { ivec2 oc = min(ob + ivec2(i & 1, i >> 1), ivec2(OUT_W - 1, OUT_H - 1)); c0[i] = texelFetch(curt, oc, 0).rgb; uu[i] = UITF(oc); }
+	for (int i = 0; i < 4; i++) {
+		ivec2 o = ob + ivec2(i & 1, i >> 1);
+		if (o.x >= OUT_W + min(pc.EW, 0)) continue;
+		vec4 u = uu[i];
+		if (still || max(u.a, maxc(u.rgb)) >= 0.02   // game HUD
+			|| lpz_cnt(o))   // LPZ overlay
+		{ imageStore(outi, o, vec4(c0[i], 1.0)); continue; }
+		todo |= 1u << i;
+	}
+	if (todo == 0u) return;
+	vec2 s = vec2(RW, RH) / OS;
+	float k = float(RW) / float(pc.EW);
+	vec2 pb = vec2(ob) + 0.5;
+	vec2 r = (pb + 0.5) * s - 0.5;
+	vec2 m = mnear(r, RW, RH) * k / s;   // in 4K pixels
+	{ vec2 r2 = r + 0.5 * m * s; if (any(notEqual(ivec2(round(r2)), ivec2(round(r))))) m = mnear(r2, RW, RH) * k / s; }
+	vec2 h = 0.5 * m;
+	{ vec2 v2 = sgv(ui.w[13] >> 16), v1 = sgv(ui.w[14]); float q2 = dot(v2, v2);
+	  if (q2 > 1.0) h *= clamp(dot(v1, v2) / q2, 0.0, 1.0); }   // stick stopping/reversing: scale the push down
+	vec2 q = pb + min(tlim(pb.x, h.x, OS.x), tlim(pb.y, h.y, OS.y)) * h;
+	// Samples that land on the HUD (up to 24 px around it) or on the overlay keep N+1 in place.
+	bool hud = lpz_cnt(ivec2(q));
+	if (texelFetch(hdt, clamp(ivec2(q) / 16, ivec2(0), ivec2(OQ16W - 1, OQ16H - 1)), 0).r > 0.5)
+	for (int j = 0; j < 9; j++) { ivec2 d = ivec2(j % 3 - 1, j / 3 - 1) * PXI(24);
+		vec4 uq = UITF(clamp(ivec2(round(q)) + d, ivec2(0), ivec2(OUT_W - 1, OUT_H - 1)));
+		if (max(uq.a, maxc(uq.rgb)) >= 0.02) { hud = true; break; } }
+	vec3 ca[4];
+	for (int i = 0; i < 4; i++) { vec2 po = vec2(ob + ivec2(i & 1, i >> 1));
+		ca[i] = hud ? c0[i] : textureLod(sampler2D(curt, samp), (po + min(tlim(po.x, h.x, OS.x), tlim(po.y, h.y, OS.y)) * h + 0.5) / OS, 0.0).rgb; }
+	for (int i = 0; i < 4; i++) {
+		if ((todo & (1u << i)) == 0u) continue;
+		imageStore(outi, ob + ivec2(i & 1, i >> 1), vec4(ca[i], 1.0));
+	}
+}

@@ -1,0 +1,7 @@
+// (TEST92-BLUR2) mbl2r: blur2 on the presented real frame (source in mbl2.glsl)
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define MBL2_REAL
+#include "mbl2.glsl"

@@ -17,7 +17,9 @@ foi o caso que travou o console ao fechar o jogo em HDR.
 (0069) o jogo pode registrar os buffers de tela de novo (ex.: abre em HDR e troca para SDR com o HDR do PS5 ligado e o do
 jogo desligado): o conjunto novo vinha sem o nosso buffer e o PS5 descartava a troca para o quadro gerado (contador 60, tela
 30; 4 de 30 sessoes da v1.3.x, issue #67). Agora todo registro seguinte acrescenta o MESMO buffer (va ja mapeada) e guarda/
-devolve a entrada da 2a saida como no 1o. +0x64 quantos registros seguintes, +0x68 o formato do ultimo. Monta com o clang (sintaxe Intel); enderecos absolutos (eboot em 0x400000)."""
+devolve a entrada da 2a saida como no 1o. +0x64 quantos registros seguintes, +0x68 o formato do ultimo.
+(v1.4.0, XRS) 4o buffer: sem a 2a saida de video, tenta 64 MiB (3o + 4o, o previsto do XRS alterna entre eles); sem
+memoria, so o 3o. +0x38 tamanho alocado (0x4000000 = com o 4o), +0x24 bit 1 = o 4o foi registrado (indice do 3o + 1). Monta com o clang (sintaxe Intel); enderecos absolutos (eboot em 0x400000)."""
 import os, subprocess, tempfile
 B = 0x400000
 # (0038) a rotina nao tem mais endereco fixo: vive no fim do .eh_frame do juego (shared/ehcave.h, ideia do Kuri - LPZ),
@@ -55,11 +57,19 @@ mov dword ptr [rax], 3
 jmp done
 sdr:
 mov dword ptr [rax], 1
+mov qword ptr [rsp + 0x10], 0x2000000
+movabs rcx, {AUXF:#x}
+cmp byte ptr [rcx], 0
+jne 3f
+mov qword ptr [rsp + 0x10], 0x4000000
+3:
 movabs rax, {DMSIZE:#x}
 call rax
+mov qword ptr [rsp + 0x18], rax
+tryalloc:
 xor edi, edi
-mov rsi, rax
-mov edx, 0x2000000
+mov rsi, qword ptr [rsp + 0x18]
+mov rdx, qword ptr [rsp + 0x10]
 mov ecx, 0x200000
 movabs r8, {FMT:#x}
 movzx r8d, byte ptr [r8]
@@ -76,10 +86,17 @@ call rax
 movabs rdx, {STATE:#x}
 mov dword ptr [rdx + 0x18], eax
 test eax, eax
-js done
+jns alloc_ok
+cmp qword ptr [rsp + 0x10], 0x4000000
+jne done
+mov qword ptr [rsp + 0x10], 0x2000000
+jmp tryalloc
+alloc_ok:
+mov rcx, qword ptr [rsp + 0x10]
+mov qword ptr [rdx + 0x38], rcx
 mov qword ptr [rsp + 8], 0
 lea rdi, [rsp + 8]
-mov esi, 0x2000000
+mov rsi, qword ptr [rsp + 0x10]
 mov edx, 0x33
 xor ecx, ecx
 mov r8, qword ptr [rsp]
@@ -118,6 +135,16 @@ mov qword ptr [rcx + 8], 0
 mov qword ptr [rcx + 0x10], 0
 mov qword ptr [rcx + 0x18], 0
 inc dword ptr [rbp - 0x28]
+cmp qword ptr [rdx + 0x38], 0x4000000
+jne one
+add rax, 0x2000000
+mov qword ptr [rcx + 0x20], rax
+mov qword ptr [rcx + 0x28], 0
+mov qword ptr [rcx + 0x30], 0
+mov qword ptr [rcx + 0x38], 0
+inc dword ptr [rbp - 0x28]
+or dword ptr [rdx + 0x24], 2
+one:
 mov dword ptr [rdx], 2
 jmp done
 again:
@@ -168,7 +195,7 @@ subprocess.check_call([llvm + 'clang.exe', '-target', 'x86_64-unknown-none', '-c
 subprocess.check_call([llvm + 'llvm-objcopy.exe', '-O', 'binary', '--only-section=.text', o, b])
 code = open(b, 'rb').read()
 # (0037) sem o jmp REG2 no fim: a rotina chama o registro e volta (ret) para devolver a entrada da 2a saida
-assert len(code) <= 0x280, len(code)   # EH_CAVE3_MAX: o blob do mihawk comeca em +0x280 (0069)
+assert len(code) <= 0x300, len(code)   # EH_CAVE3_MAX (v1.4.0: 0x300, o 4o buffer do XRS); o blob comeca em +EH_BLOB_OFF
 assert code[-1] == 0xc3, "a rotina termina em ret"
 with open('cave.h', 'w', newline='\n') as f:
     f.write('#define CAVE_STATE %#xULL\n#define CAVE_HOOK %#xULL\n' % (STATE, HOOK))

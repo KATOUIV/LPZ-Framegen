@@ -1,0 +1,40 @@
+// XRS Lite (TEST83-LITE): diagnostic capture of the Lite chain, last Lite pass (after lt_comp). While EXT[107] bit 3 (8) is set,
+// every mid frame copies the Lite's own 960x540 images, the generated frame at Q size and the camera fit into a LINEAR buffer
+// (the CPU clears the bit and waits a few frames before reading, so the copy it reads is whole). Off: returns at the first line.
+// Buffer (uint words): [0..15] header (magic 'LPZL', w, h, frame count, word offsets), [16..47] camera fit (LRG[0..31]),
+// then DM (rgba16f as 2 x packHalf2x16), ZQ (float bits), CQ (packHalf2x16), NQ, N1Q, G (packUnorm4x8, G = 4x4 mean of the 4K frame).
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "lt_common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D dmt;   // DM
+layout(binding = 1) uniform texture2D zqt;   // ZQ
+layout(binding = 2) uniform texture2D cqt;   // CQ
+layout(binding = 3) uniform texture2D nqt;   // NQ
+layout(binding = 4) uniform texture2D n1qt;  // N1Q
+layout(binding = 5) uniform texture2D gt;    // generated frame (4K, written by lt_comp)
+layout(std430, binding = 6) readonly buffer RGB { uint r[]; } rg;
+layout(std430, binding = 7) writeonly buffer CAPB { uint c[]; } cap;
+layout(std430, binding = 8) buffer EXTB { uint e[]; } ext;
+layout(std430, binding = 9) readonly buffer UIB { uint w[]; } ui;
+const uint NP = 960u * 540u, O_DM = 256u, O_ZQ = O_DM + 2u * NP, O_CQ = O_ZQ + NP, O_NQ = O_CQ + NP, O_N1Q = O_NQ + NP, O_G = O_N1Q + NP;
+void main() {
+	ivec2 q = ivec2(gl_GlobalInvocationID.xy); if (q.x >= QS.x || q.y >= QS.y) return;
+	LT_GATE(ui);
+	if ((ext.e[107] & 8u) == 0u) return;
+	uint i = uint(q.y * QS.x + q.x);
+	if (i == 0u) { uint fr = atomicAdd(ext.e[109], 1u) + 1u;
+		cap.c[0] = 0x4C5A504Cu; cap.c[1] = 960u; cap.c[2] = 540u; cap.c[3] = fr; cap.c[4] = O_DM; cap.c[5] = O_ZQ; cap.c[6] = O_CQ; cap.c[7] = O_NQ; cap.c[8] = O_N1Q; cap.c[9] = O_G;
+		cap.c[10] = ext.e[0]; cap.c[11] = ext.e[1]; cap.c[12] = uint(pc.EW); cap.c[13] = uint(pc.EH);
+		for (int a = 0; a < 32; a++) cap.c[16 + a] = rg.r[a]; }
+	vec4 d = texelFetch(dmt, q, 0);
+	cap.c[O_DM + 2u * i] = packHalf2x16(d.xy); cap.c[O_DM + 2u * i + 1u] = packHalf2x16(d.zw);
+	cap.c[O_ZQ + i] = floatBitsToUint(texelFetch(zqt, q, 0).x);
+	cap.c[O_CQ + i] = packHalf2x16(texelFetch(cqt, q, 0).xy);
+	cap.c[O_NQ + i] = packUnorm4x8(texelFetch(nqt, q, 0));
+	cap.c[O_N1Q + i] = packUnorm4x8(texelFetch(n1qt, q, 0));
+	vec4 g = vec4(0.0); for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) g += texelFetch(gt, q * 4 + ivec2(x, y), 0);
+	cap.c[O_G + i] = packUnorm4x8(g / 16.0);
+}

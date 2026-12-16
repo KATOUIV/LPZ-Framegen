@@ -1,0 +1,511 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_control_flow_attributes : require
+// LPZ 2.x (TEST81) ICONES DO MUNDO A 60 - roda no meio logo depois do vg_sync_gmont (XRS e combo).
+// O gmont copia o N+1 no lugar em todo pixel da camada de HUD do jogo (-22, so do N+1): marcador de loja/missao, aviso
+// "aperte X" preso a um objeto e icone que anda com a cena ficavam na posicao do N+1 no quadro gerado = passo de 30.
+// Um grupo (16x16) por bloco de 64x64 do 4K:
+//  1) amostras a cada 4 px numa janela de 128x128 (bloco +-32) onde a HUD do N+1 e forte (>= 0,8);
+//  2) parado: a cor do N+1 nessas amostras = a do N no mesmo lugar -> HUD fixa na tela, o bloco nao e tocado (fica o gmont);
+//  3) senao procura o deslocamento d (N = N+1 + d) que leva o N+1 ao N nessas amostras: +-64 px de 4 em 4 (luma, memoria
+//     compartilhada), depois +-3 px de 1 em 1; so aceita se o erro cair a menos da metade e ficar pequeno;
+//  4) cada pixel p do bloco: icone no meio do caminho = o do N+1 em p - d/2 (nitido; o N em p + d/2 so confere que e o
+//     mesmo icone), com o alfa da HUD do N+1 em p - d/2; o fundo onde o icone estava no N+1 vem do N+1/N empurrados pela
+//     metade do vetor do jogo, de onde nao ha icone. HUD parada no pixel (N = N+1 no lugar) nunca e mexida.
+// Chave: EXT[107] bit 0 (tune "icones"; 0 = nao escreve nada no quadro).
+// (TEST90) bit 4 (16) de EXT[107] = comportamento da TEST86 (bit 2 = captura do cb_bc, bit 3 = lt_cap) (tune "icones 2"). Sem ele (icones 1) o passe fica estavel para icone
+// preso a carro e texto de interacao: (a) bloco 16x16 que o hudm marcou "anda com o mundo" (hdt.b) entra na busca e, onde o
+// vetor do jogo nao explica o d achado (> 2 px), o pixel e refeito aqui (antes metade dos blocos do icone ia com o vetor do
+// fundo e metade com o d, e a divisao mudava a cada quadro = pisca/rasga); (b) icone chapado (branco) e texto tem varios d
+// com erro quase igual (a amostra cai em outro pedaco claro): a busca soma uma penalidade pequena pela distancia ao vetor
+// medio do jogo sob o icone, entao o empate nao muda de lado a cada quadro; (c) amostra forte a partir de 0,5 do maior alfa,
+// minimo 4 (borda e traco fino entram na comparacao); (d) histerese: bloco que andou no quadro gerado anterior (1 bit por
+// bloco em EXT[128..191]) aceita com limites mais largos; (e) composicao ciente do alfa: o fundo atras de um icone de alfa a
+// muda ate (1-a), isso nao zera o pixel do icone.
+// Captura (bit 1 de EXT[107], so enquanto o injetor captura; nunca no combo): grava as imagens da captura do XRS a partir
+// deste quadro do meio - antes elas eram copiadas na lista real, quando o jogo ja reescreve vetores/HUD/quadro gerado do
+// proximo quadro (vetores e "gerado" saiam como lixo). 15 = N, 16 = N+1, 17 = gerado (depois dos icones), 18 = vetores
+// crus (2 half por pixel, 1 a cada 2x2 do jogo), 19 = profundidade crua, 21 = HUD do N+1 (r = alfa, g = canal mais forte).
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(push_constant) uniform Params { int EW, EH; } pc;
+#ifdef PCEW
+#define EWV PCEW   // so no PC (vkrun3 nao tem push constants)
+#else
+#define EWV pc.EW
+#endif
+layout(binding = 0) uniform texture2D prevt;   // N
+layout(binding = 1) uniform texture2D curt;    // N+1
+layout(binding = 2) uniform texture2D mvt;     // vetores do jogo (N+1 -> N)
+layout(binding = 3) uniform texture2D uit;     // camada de HUD do jogo (do N+1)
+layout(binding = 4) uniform texture2D hdt;     // vg_sync_hudd 240x135: r = HUD a ate 2 blocos de 16 px
+layout(std430, binding = 5) readonly buffer EXTB { uint e[]; } ext;
+layout(std430, binding = 5) buffer EXTW { uint e[]; } extw;   // (TEST90) o mesmo EXT so para os bits de histerese EXT[128..191] (icones 1; atomicos):
+                                                             // ext continua readonly, entao as leituras uniformes seguem escalares como na TEST86
+layout(std430, binding = 6) readonly buffer UIB { uint w[]; } ui;
+layout(binding = 7, rgba8) uniform restrict image2D outi;   // quadro gerado
+layout(binding = 8, rgba8) uniform writeonly image2D k15;   // captura (so com EXT[107] bit 1)
+layout(binding = 9, rgba8) uniform writeonly image2D k16;
+layout(binding = 10, rgba8) uniform writeonly image2D k17;
+layout(binding = 11, rgba8) uniform writeonly image2D k18;
+layout(binding = 12, r32f) uniform writeonly image2D k19;
+layout(binding = 13, rgba8) uniform writeonly image2D k21;
+layout(binding = 14) uniform texture2D dpt;   // profundidade do jogo (so para a captura)
+const ivec2 OS = ivec2(3840, 2160);
+shared float L0[4096];       // luma do N, grade de 4 px, janela 256x256 (bloco +-96)
+shared float L1[1024];       // luma do N+1 nas amostras (grade de 4 px, bloco +-32)
+shared uint ML[1024];        // amostras fortes (indices)
+shared uint nm, acc[49], s0a, s0n, amx;
+shared float AS[1024];      // alfa da HUD nas amostras
+shared float bv[256]; shared int bi[256];
+shared int okb; shared ivec2 dsh;
+shared uint TL[1024], TM[1024], tln;   // (RC21) lista dos blocos do aviso (modo 2)
+shared uint tw, tn, txx, te0, tacc[49], tpk, trs; shared int tcx, tcy, ex0, ey0, ex1, ey1; shared int tsx, tsy, tok, tbx0, tby0, tbx1, tby1; shared ivec2 td;   // (RC20 texto_fix 2)
+shared uint hp, nin; shared int pvx, pvy;   // (TEST90) hp = o bloco andou no quadro gerado anterior; pv = soma do vetor do jogo nas amostras (x16)
+float maxc(vec3 v) { return max(v.r, max(v.g, v.b)); }
+float lum(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+ivec2 cl(ivec2 q) { return clamp(q, ivec2(0), OS - 1); }
+vec3 C1(ivec2 q) { return texelFetch(curt, cl(q), 0).rgb; }
+vec3 C0(ivec2 q) { return texelFetch(prevt, cl(q), 0).rgb; }
+#ifndef THN
+#define THN 0.5
+#endif
+float hu(ivec2 q) { vec4 u = texelFetch(uit, cl(q), 0); return max(u.a, maxc(u.rgb)); }
+bool lpz_cnt(ivec2 o) {
+	for (uint v = 0u; v < 2u; v++) { uint b1 = ext.e[1013u + 2u * v]; if (b1 == 0u || (ext.e[1000u + 2u * v] & 2u) == 0u) continue; uint b0 = ext.e[1012u + 2u * v];
+		if (o.x >= int(b0 & 0xffffu) - 8 && o.y >= int(b0 >> 16u) - 8 && o.x < int(b1 & 0xffffu) + 8 && o.y < int(b1 >> 16u) + 8) return true; }
+	return false; }
+bool pv_mk(uint v, ivec2 o) {   // contador/menu do LPZ desenhado no quadro real (mesma conta do gmont)
+	uint fl = ext.e[1000u + 2u * v];
+	if (fl == 0u) return false;
+	if ((fl & 2u) != 0u) { uint a = ext.e[1012u + 2u * v], c = ext.e[1013u + 2u * v]; return o.x >= int(a & 0xffffu) && o.y >= int(a >> 16u) && o.x < int(c & 0xffffu) && o.y < int(c >> 16u); }
+	ivec2 q = o - ivec2(int(ext.e[1001u + 2u * v]), 0);
+	if (q.x < 0 || q.y < 0 || q.x >= 1024 || q.y >= 928) return false;
+	uint i = uint((q.y >> 1) * 512 + (q.x >> 1));
+	return ((ext.e[1024u + v * 7424u + (i >> 5u)] >> (i & 31u)) & 1u) != 0u;
+}
+bool fora(ivec2 o) {   // o que o gmont deixa como esta (cartao, menu, minimapa, contador)
+	if (lpz_cnt(o) || pv_mk(0u, o) || pv_mk(1u, o)) return true;
+	if (ui.w[0] != 0u && ui.w[2] != 0u && o.x >= 2570 && o.x < 2570 + 1200 && o.y >= 340 && o.y < 340 + 1464) return true;
+	if (o.x >= 40 && o.x < 720 && o.y >= 1700) return true;   // minimapa e os icones da borda dele (fixo na tela; o gmont gira o mapa sozinho)
+	return false;
+}
+void icones() {
+	uint t = gl_LocalInvocationIndex;
+	ivec2 bo = ivec2(gl_WorkGroupID.xy) * 64;
+	bool nv = (ext.e[107] & 16u) == 0u;   // (TEST90) icones 1
+	if (t == 0u) { okb = 1; nm = 0u; s0a = 0u; s0n = 0u; amx = 0u; hp = 0u; nin = 0u; pvx = 0; pvy = 0;
+		if ((ext.e[107] & 17u) == 1u) { uint bi = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;   // (TEST90) le e apaga o bit do bloco
+			if (bi < 2048u) hp = (atomicAnd(extw.e[128u + (bi >> 5u)], ~(1u << (bi & 31u))) >> (bi & 31u)) & 1u; }
+		if ((ext.e[107] & 1u) == 0u || ui.w[408] == 0u || ui.w[407] != 4u || ext.e[31] == 0x50414E31u || (ext.e[40] == 0x4C505A31u && uintBitsToFloat(ext.e[21]) >= 0.5)) okb = 0;
+		else { int RW = max(int(ext.e[0]), 1), RH = max(int(ext.e[1]), 1);
+			if (ext.e[2] < uint(RW * RH) / 4000u || ext.e[6] * 200u > uint(max(RW / 4, 1) * max(RH / 4, 1))) okb = 0;   // cena parada ou vetores ruins: o gmont copiou o N+1 inteiro
+			else { int h = 0; for (int j = 0; j < 16; j++) { vec4 q = texelFetch(hdt, clamp(bo / 16 + ivec2(j & 3, j >> 2), ivec2(0), ivec2(239, 134)), 0); if (q.r > 0.5 && (q.b < 0.5 || nv)) h = 1; } okb = h;
+				// (RC20, texto_fix, EXT 38 = 'TXF1') world-anchored HUD (hdt.b) anywhere in the 128x128 window: the block is left as the gmont
+				// made it (that HUD whole from N+1). One d per 64 px block split the prompt/text in pieces of two positions.
+				if (h != 0 && (ext.e[38] == 0x54584631u || ext.e[38] == 0x54584632u)) for (int j = 0; j < 64; j++) { vec4 q = texelFetch(hdt, clamp(bo / 16 - 2 + ivec2(j & 7, j >> 3), ivec2(0), ivec2(239, 134)), 0); if (q.r > 0.5 && q.b > 0.5) okb = 0; } } } }
+	if (t < 49u) acc[t] = 0u;
+	barrier();
+	if (okb == 0) return;
+	// 1) amostras fortes da HUD do N+1 (janela bloco +-32, grade de 4 px): alfa >= 70% do maior alfa da janela (icones do jogo
+	//    tem nucleo semitransparente, ~0,7) e >= 0,3; o resto da janela nao entra na comparacao
+	[[dont_unroll]] for (uint k = t; k < 1024u; k += 256u) {
+		ivec2 q = bo - 32 + ivec2(int(k & 31u), int(k >> 5u)) * 4 + 2;
+		float a = all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, OS)) && !fora(q) ? hu(q) : 0.0;
+		L1[k] = lum(C1(q)); AS[k] = a; atomicMax(amx, uint(min(a, 1.0) * 4096.0)); }
+	barrier();
+	float th = max(0.3, (nv ? THN : 0.7) * float(amx) / 4096.0);
+	[[dont_unroll]] for (uint k = t; k < 1024u; k += 256u) if (AS[k] >= th) { ivec2 q = bo - 32 + ivec2(int(k & 31u), int(k >> 5u)) * 4 + 2;
+		uint i = atomicAdd(nm, 1u); ML[i] = k; atomicAdd(s0a, uint(min(abs(L1[k] - lum(C0(q))), 1.0) * 4096.0)); atomicAdd(s0n, 1u);
+		if (nv) { int RW = max(int(ext.e[0]), 1), RH = max(int(ext.e[1]), 1); vec2 s = vec2(RW, RH) / vec2(OS);   // (TEST90) vetor do jogo sob a amostra
+			ivec2 r = clamp(ivec2(round((vec2(q) + 0.5) * s - 0.5)), ivec2(0), ivec2(RW - 1, RH - 1));
+			vec2 m = texelFetch(mvt, r, 0).xy * (float(RW) / float(max(EWV, 1))) / s; if (any(isnan(m)) || any(isinf(m))) m = vec2(0.0);
+			m = clamp(m, vec2(-256.0), vec2(256.0)); atomicAdd(pvx, int(round(m.x * 16.0))); atomicAdd(pvy, int(round(m.y * 16.0)));
+			if (all(greaterThanEqual(q, bo)) && all(lessThan(q, bo + 64))) atomicAdd(nin, 1u); } }
+	barrier();
+	uint n = nm; float e0 = float(s0a) / (4096.0 * float(max(s0n, 1u)));
+	vec2 pv = vec2(float(pvx), float(pvy)) / (16.0 * float(max(n, 1u)));   // (TEST90) vetor medio do jogo sob o icone
+	float lam = 0.0005 * float(n);   // (TEST90) penalidade por px de distancia ao pv (desempate; ~0,01 de luma por amostra a 20 px)
+	if (n < (nv ? 4u : 6u) || e0 < 0.02 || (nv && nin < 4u)) return;   // (TEST90) nin: icone do N+1 dentro do bloco (so a borda da janela = decisao fraca)   // sem HUD forte, ou HUD parada na tela (fica como o gmont fez)
+	[[dont_unroll]] for (uint k = t; k < 4096u; k += 256u) L0[k] = lum(C0(bo - 96 + ivec2(int(k & 63u), int(k >> 6u)) * 4 + 2));
+	barrier();
+	// 2) busca grossa: d de -64 a 64 px de 4 em 4 (33 x 33)
+	float best = 1e9; int bc = 0;
+	[[dont_unroll]] for (uint c = t; c < 1089u; c += 256u) {
+		int dx = int(c % 33u) - 16, dy = int(c / 33u) - 16; float s = 0.0;
+		[[dont_unroll]] for (uint j = 0u; j < n; j++) { uint k = ML[j]; int i = int(k & 31u), r = int(k >> 5u);
+			s += abs(L1[k] - L0[(16 + r + dy) * 64 + 16 + i + dx]); }
+		if (nv) s += lam * (abs(float(4 * dx) - pv.x) + abs(float(4 * dy) - pv.y));
+		if (s < best) { best = s; bc = int(c); } }
+	bv[t] = best; bi[t] = bc;
+	barrier();
+	[[dont_unroll]] for (uint st = 128u; st > 0u; st >>= 1) { if (t < st && bv[t + st] < bv[t]) { bv[t] = bv[t + st]; bi[t] = bi[t + st]; } barrier(); }
+	ivec2 dg = ivec2(bi[0] % 33 - 16, bi[0] / 33 - 16) * 4;
+	// 3) refino de 1 em 1 px (+-3) com as amostras em resolucao cheia
+	[[dont_unroll]] for (uint j = t; j < n; j += 256u) { uint k = ML[j]; ivec2 q = bo - 32 + ivec2(int(k & 31u), int(k >> 5u)) * 4 + 2; float l1 = L1[k];
+		[[dont_unroll]] for (int r = 0; r < 49; r++) atomicAdd(acc[r], uint(min(abs(l1 - lum(C0(q + dg + ivec2(r % 7 - 3, r / 7 - 3)))), 1.0) * 4096.0)); }
+	barrier();
+	if (t == 0u) { uint b = 0u;
+		if (nv) { float bs = 1e30; for (uint r = 0u; r < 49u; r++) { vec2 dr = vec2(dg + ivec2(int(r % 7u) - 3, int(r / 7u) - 3));   // (TEST90) mesmo desempate
+				float v = float(acc[r]) / 4096.0 + lam * (abs(dr.x - pv.x) + abs(dr.y - pv.y)); if (v < bs) { bs = v; b = r; } } }
+		else for (uint r = 1u; r < 49u; r++) if (acc[r] < acc[b]) b = r;
+		ivec2 d = dg + ivec2(int(b % 7u) - 3, int(b / 7u) - 3); float eb = float(acc[b]) / (4096.0 * float(n));
+		dsh = d; okb = (eb < 0.15 && eb < 0.5 * e0 && (d.x != 0 || d.y != 0)) ? 1 : 0;
+		if (nv) {   // (TEST90) histerese: quem andou no quadro anterior aceita com limites mais largos
+			okb = ((hp != 0u ? (eb < 0.25 && eb < 0.75 * e0) : (eb < 0.15 && eb < 0.5 * e0)) && (d.x != 0 || d.y != 0)) ? 1 : 0;
+			if (okb != 0 && (ext.e[107] & 1u) != 0u) { uint bi = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+				if (bi < 2048u) atomicOr(extw.e[128u + (bi >> 5u)], 1u << (bi & 31u)); } }
+#ifdef DBG
+		imageStore(k19, ivec2(gl_WorkGroupID.x * 8u, gl_WorkGroupID.y), vec4(float(okb) + 2.0 * float(hp)));
+		imageStore(k19, ivec2(gl_WorkGroupID.x * 8u + 1u, gl_WorkGroupID.y), vec4(float(n)));
+		imageStore(k19, ivec2(gl_WorkGroupID.x * 8u + 2u, gl_WorkGroupID.y), vec4(e0));
+		imageStore(k19, ivec2(gl_WorkGroupID.x * 8u + 3u, gl_WorkGroupID.y), vec4(eb));
+		imageStore(k19, ivec2(gl_WorkGroupID.x * 8u + 4u, gl_WorkGroupID.y), vec4(float(d.x)));
+		imageStore(k19, ivec2(gl_WorkGroupID.x * 8u + 5u, gl_WorkGroupID.y), vec4(float(d.y)));
+#endif
+	}
+	barrier();
+	if (okb == 0) return;
+	ivec2 d = dsh;
+	// 4) composicao no meio do caminho
+	int RW = max(int(ext.e[0]), 1), RH = max(int(ext.e[1]), 1);
+	vec2 s = vec2(RW, RH) / vec2(OS); float kk = float(RW) / float(max(EWV, 1));
+	ivec2 hd = ivec2(floor(vec2(d) * 0.5 + 0.5));   // N+1 em p - hd, N em p - hd + d
+	[[dont_unroll]] for (int j = 0; j < 16; j++) {
+		ivec2 p = bo + ivec2(int(t & 15u), int(t >> 4u)) * 4 + ivec2(j & 3, j >> 2);
+		if (any(greaterThanEqual(p, OS)) || fora(p)) continue;
+		if (texelFetch(hdt, clamp(p / 16, ivec2(0), ivec2(239, 134)), 0).b > 0.5) {   // b: o gmont ja levou essa HUD com o mundo
+			if (!nv) continue;
+			ivec2 rb = clamp(ivec2(round((vec2(p) + 0.5) * s - 0.5)), ivec2(0), ivec2(RW - 1, RH - 1));   // (TEST90) so fica se o vetor do jogo explica o d
+			vec2 mb = texelFetch(mvt, rb, 0).xy * kk / s; if (any(isnan(mb)) || any(isinf(mb))) mb = vec2(0.0);
+			if (all(lessThanEqual(abs(mb - vec2(d)), vec2(2.0)))) continue; }
+		vec3 c1p = C1(p), c0p = C0(p); float ap = hu(p);
+		if (ap >= 0.02 && maxc(abs(c1p - c0p)) < 0.03 && maxc(abs(c1p - C0(p + d))) >= 0.03 && !(nv && hu(p - d) >= 0.02)) continue;   // HUD parada aqui (e o movimento nao explica): intocada
+		// (TEST90) ... a nao ser que o proprio icone, andando d, cubra p no N (sobreposicao do icone chapado consigo mesmo = arco fantasma)
+		ivec2 q1 = p - hd, q0 = q1 + d;
+		float a1 = hu(q1); vec3 i1 = C1(q1), i0 = C0(q0);
+		if (a1 >= 0.02 && (maxc(abs(i1 - i0)) > (nv ? 0.25 + 0.75 * (1.0 - min(a1, 1.0)) : 0.25) || (maxc(abs(i1 - C0(q1))) < 0.03 && maxc(abs(i1 - i0)) >= 0.03) || fora(q1) || fora(q0))) a1 = 0.0;   // fonte nao e o icone que andou
+		ivec2 r = clamp(ivec2(round((vec2(p) + 0.5) * s - 0.5)), ivec2(0), ivec2(RW - 1, RH - 1));
+		vec2 m = texelFetch(mvt, r, 0).xy * kk / s; if (any(isnan(m)) || any(isinf(m))) m = vec2(0.0);
+		ivec2 mh = ivec2(floor(0.5 * m + 0.5));
+		bool suj = ap >= 0.02 || hu(p - mh) >= 0.02 || hu(p + mh - d) >= 0.02;   // o gmont pos (ou puxou) o icone do N+1 ou do N aqui
+		if (!suj && a1 < 0.02) continue;
+		vec3 bg = imageLoad(outi, p).rgb;
+		if (suj) { vec3 sb = vec3(0.0); float sw = 0.0;
+			if (hu(p - mh) < 0.02 && !fora(p - mh)) { sb += C1(p - mh); sw += 1.0; }
+			if (hu(p + mh) < 0.02 && hu(p + mh - d) < 0.02 && !fora(p + mh)) { sb += C0(p + mh); sw += 1.0; }
+			if (sw > 0.0) bg = sb / sw;
+			else if (nv && hu(p + mh - d) < 0.02 && !fora(p + mh)) bg = C0(p + mh); }   // (TEST90) icone grosso: o N ali nao tem o icone (ele andou d); antes ficava a copia do N+1 (fantasma)
+		vec3 o = mix(bg, i1, clamp(nv ? a1 * (1.0 / 0.7) : a1, 0.0, 1.0));   // icone do N+1 inteiro (nitido) levado ao meio do caminho
+		// (TEST90) i1 ja e o icone composto sobre o fundo do N+1: misturar de novo com o alfa (~0,7 no nucleo) deixava o icone
+		// ~30% mais apagado so no quadro gerado = brilho alternando a 60 (pisca). Nucleo (a >= 0,7) vai inteiro; borda proporcional.
+		imageStore(outi, p, vec4(o, 1.0));
+	}
+}
+// (RC20, texto_fix 2: EXT 38 = 'TXF2') AVISO/TEXTO PRESO AO MUNDO A 60. O aviso inteiro anda meio caminho com UM deslocamento so,
+// o mesmo em todos os grupos (cada grupo perto dele refaz a mesma conta sobre o quadro inteiro, so somas inteiras = mesmo resultado):
+//  1) blocos de 16 px "HUD que anda com o mundo" (hudd.b) do quadro inteiro: vetor do jogo no centro de cada um (o objeto onde o
+//     aviso esta preso) -> media e espalhamento; mais de um movimento (espalhamento > 3 px) = ambiguo;
+//  2) medida no aviso inteiro: amostras fortes da HUD do N+1 nesses blocos contra o N deslocado, d = media +-3 px (49 candidatos);
+//     aceita so se o erro cai a menos da metade do "parado", fica pequeno e o 2o melhor (a 2 px ou mais) e 25% pior;
+//  3) aviso = toda HUD do N+1 dentro da caixa dos blocos marcados + 32 px; cada pixel: onde o aviso fica no meio do caminho, o N+1 em p - d/2 (inteiro, nitido); onde ele estava no N+1 ou no N e saiu,
+//     o N+1 em p - d/2 (o fundo preso ao mesmo objeto, sem aviso ali). Fora disso nada muda.
+// Ambiguo ou sem aviso: nada escrito aqui = texto_fix 1 (o gmont ja deixou o aviso inteiro do N+1).
+// Modo 1 ('TXF1') usa a mesma medida so para apagar o aviso do N que a mistura/vetor do fundo trazia (fica o N+1 no lugar).
+// (RC21d) ICONES PEQUENOS DO MUNDO NO MODO 1: 2a volta da mesma conta (ico), so com os blocos de icone (hudd.b com a = 0: sem texto
+// nem painel colado) -> o icone anda meio caminho inteiro; o texto/aviso continua inteiro do N+1. Vetor ate 128 px (modo 2: 64).
+bool ico = false, fon2 = false;   // fon2 + ico = o grupo de HUD da ficha fsl (RC21f)
+bool hmk(vec4 h) { return h.b > 0.5 && (!ico || h.a < 0.5); }
+bool hmi(ivec2 q) { ivec2 c = q / 16; [[dont_unroll]] for (int j = 0; j < 25; j++) if (hmk(texelFetch(hdt, clamp(c + ivec2(j % 5 - 2, j / 5 - 2), ivec2(0), ivec2(239, 134)), 0))) return true; return false; }
+bool hmb(ivec2 q) { return hmk(texelFetch(hdt, clamp(q / 16, ivec2(0), ivec2(239, 134)), 0)); }
+// o aviso = toda HUD dentro da caixa dos blocos marcados (+32 px): o hudm nao marca todos os blocos do aviso (borda, letra fina)
+// (RC21) modo 2: +192 px dos lados (o botao/icone a esquerda do texto quase nunca sai marcado), fora das zonas fixas do HUD
+bool htf(ivec2 q);
+bool htx(ivec2 q) { if (ico && fon2) return htf(q); int mx = ext.e[38] == 0x54584632u ? 192 : 32;
+	if (hu(q) < 0.02 || q.x < tbx0 * 16 - mx || q.y < tby0 * 16 - 32 || q.x >= tbx1 * 16 + 16 + mx || q.y >= tby1 * 16 + 48) return false;
+	if (ico) return hmi(q);   // so o icone e a borda dele (+-2 blocos), nunca outro HUD dentro da caixa
+	return mx == 32 || !((q.x < 900 && q.y < 260) || (q.x >= 2900 && q.y < 330) || (q.x < 900 && q.y >= 1560)); }   // (o minimapa esta dentro da zona de baixo)
+// (RC21f, icone_firme: EXT 15872 = 'ICF1') ICONE E AVISO DO MUNDO A 60, MEDIDOS PELA PROPRIA CAMADA DE HUD. Cada grupo isolado
+// de HUD fora das zonas fixas (icone ate 128 px: icone_firme; aviso = botao + pontos + palavra ate 1400x200: aviso_firme) tem uma ficha em EXT (8 fichas, 2 copias de 8 palavras: le a do quadro real anterior,
+// escreve a outra; carimbo = UI 402). O d e a diferenca do centro do alfa entre os dois quadros reais: nao depende do fundo, do vetor
+// do jogo nem da marca do hudm (que quase nunca saia: a amostra do icone e comparada com o vetor do que esta atras dele). Um d por
+// grupo; todo bloco de 64 px perto dele refaz a mesma conta inteira (so somas) = o icone anda inteiro. So anda se for rigido (mesmo
+// tamanho) e, para comecar, se a imagem confirma. Falhou: segue o ultimo d ate 8 quadros. Outro HUD chegando a ate 64 px
+// = os dois viram um grupo so: fica do N+1 inteiro e so volta a andar depois de 6 quadros.
+// Ficha: 0 carimbo, 1/2 centro (1/16 px), 3/4 caixa (cantos, 16+16), 5 soma do alfa, 6 d (16+16), 7 idade | segurados << 8 | espera << 16.
+// Contadores: 15873 carimbo, 15874 quadros com icone andando, 15875 icones que andaram, 15876 segurados, 15877 parou, 15878 maior |d|, 15879 chaves (1 icone, 2 aviso).
+const uint FS = 15872u, FN = 8u, FLIM = 15000000u;   // 150 ms do relogio da GPU
+shared int F[128];        // fichas lidas: [i*16 + 0..7] caixa prevista x0 y0 x1 y1 | 4/5 centro | 6/7 d | 8 soma | 9 idade | 10 segurados | 11 falhas | 12/13 tamanho | 14 dt em ms | 15 copia a escrever
+shared int D[64];         // resultado: [i*8 + 0..3] caixa no N+1 | 4/5 d | 6 anda
+shared uint fnear, fany, fch; shared uint fsw, fsx, fsy, fs2, fe0, feb, fen;
+bool firm = false; int fsl = 0;
+bool fon() { return ext.e[FS] == 0x49434631u && (ext.e[107] & 17u) == 1u && ui.w[408] != 0u && ui.w[407] == 4u && ext.e[31] != 0x50414E31u && !(ext.e[40] == 0x4C505A31u && uintBitsToFloat(ext.e[21]) >= 0.5); }
+bool fixa(ivec2 c) { return (c.x < 900 && c.y < 260) || (c.x >= 2900 && c.y < 330) || (c.x < 900 && c.y >= 1560) || c.y >= 1720; }   // barras, dinheiro, minimapa, legendas
+bool cruza(ivec4 a, ivec4 b, int m) { return a.x - m < b.z && b.x < a.z + m && a.y - m < b.w && b.y < a.w + m; }
+ivec4 fbx(int i) { return ivec4(F[i * 16], F[i * 16 + 1], F[i * 16 + 2], F[i * 16 + 3]); }
+void firme() {
+	uint t = gl_LocalInvocationIndex; ivec2 bo = ivec2(gl_WorkGroupID.xy) * 64; ivec4 bl = ivec4(bo, bo + 64);
+	if (t == 0u) { fnear = 0u; fany = 0u; tln = 0u; }
+	if (t < 64u) D[t] = 0;
+	if (t < FN) { int b = int(FS + 16u + t * 16u), o = int(t) * 16; uint st = ui.w[402], a0 = st - ext.e[b], a1 = st - ext.e[b + 8];
+		int rd = a0 == 0u ? 1 : a1 == 0u ? 0 : a0 < a1 ? 0 : 1; uint dt = rd == 0 ? a0 : a1; int c = b + rd * 8; uint k = ext.e[c + 7];
+		int age = dt < FLIM && dt != 0u ? int(k & 255u) : 0;
+		ivec2 p0 = ivec2(int(ext.e[c + 3] & 0xffffu), int(ext.e[c + 3] >> 16u)), p1 = ivec2(int(ext.e[c + 4] & 0xffffu), int(ext.e[c + 4] >> 16u));
+		ivec2 dp = ivec2(int(ext.e[c + 6] << 16u) >> 16, int(ext.e[c + 6]) >> 16);
+		F[o] = p0.x - dp.x; F[o + 1] = p0.y - dp.y; F[o + 2] = p1.x - dp.x; F[o + 3] = p1.y - dp.y; F[o + 4] = int(ext.e[c + 1]); F[o + 5] = int(ext.e[c + 2]); F[o + 6] = dp.x; F[o + 7] = dp.y;
+		F[o + 8] = int(ext.e[c + 5]); F[o + 9] = age; F[o + 10] = int((k >> 8u) & 255u); F[o + 11] = int((k >> 16u) & 255u); F[o + 12] = p1.x - p0.x; F[o + 13] = p1.y - p0.y; F[o + 14] = int(dt / 99824u); F[o + 15] = b + (1 - rd) * 8;
+		// alcance: onde estava, onde deve estar, +- folga
+		if (age > 0 && cruza(ivec4(min(p0, p0 - dp), max(p1, p1 - dp)), bl, 56)) atomicOr(fnear, 1u << t); }
+	barrier();
+	// HUD deste bloco que nenhuma ficha cobre -> procura grupos novos
+	if (t < 4u) { ivec2 c = bo + ivec2(int(t & 1u), int(t >> 1u)) * 32 + 16; bool n = texelFetch(hdt, clamp(c / 16, ivec2(0), ivec2(239, 134)), 0).r > 0.5 && !fixa(c) && !fora(c);
+		[[dont_unroll]] for (int i = 0; i < 8; i++) if (F[i * 16 + 9] > 1 && cruza(fbx(i), ivec4(c, c + 1), 72)) n = false;
+		if (n) atomicOr(fany, 1u); }
+	barrier();
+	if (fnear == 0u && fany == 0u) return;
+	if (fany != 0u) {   // celulas de 32 px com HUD (hudd.r = HUD a ate 2 blocos)
+		[[dont_unroll]] for (uint i = t; i < 8160u; i += 256u) { ivec2 c = ivec2(int(i % 120u), int(i / 120u)) * 32 + 16;
+			if (texelFetch(hdt, min(c / 16, ivec2(239, 134)), 0).r <= 0.5 || fixa(c) || fora(c)) continue;
+			uint k = atomicAdd(tln, 1u); if (k < 512u) TL[k] = i; }
+		barrier();
+		uint n = tln <= 512u ? tln : 0u;
+		[[dont_unroll]] for (uint k = t; k < n; k += 256u) L1[k] = float(k);   // rotulo = menor indice do grupo (vizinhas de 8)
+		barrier();
+		[[dont_unroll]] for (int it = 0; it < 40; it++) {
+			if (t == 0u) fch = 0u;
+			barrier();
+			[[dont_unroll]] for (uint k = t; k < n; k += 256u) { float m = L1[k]; int x = int(TL[k] % 120u), y = int(TL[k] / 120u);
+				[[dont_unroll]] for (uint j = 0u; j < n; j++) if (abs(int(TL[j] % 120u) - x) <= 1 && abs(int(TL[j] / 120u) - y) <= 1) m = min(m, L1[j]);
+				AS[k] = min(m, L1[uint(m)]); }
+			barrier();
+			[[dont_unroll]] for (uint k = t; k < n; k += 256u) if (AS[k] != L1[k]) { L1[k] = AS[k]; atomicOr(fch, 1u); }
+			barrier();
+			if (fch == 0u) break; }
+		// cada raiz: menor celula (ordem igual em todos os grupos), caixa, e se alguma ficha ja cobre
+		[[dont_unroll]] for (uint k = t; k < n; k += 256u) { bool nv = uint(L1[k]) == k; int x0 = 999, y0 = 999, x1 = -1, y1 = -1; uint mi = 0xffffffffu;
+			[[dont_unroll]] for (uint j = 0u; j < n && nv; j++) if (L1[j] == L1[k]) { int u = int(TL[j] % 120u), v = int(TL[j] / 120u); x0 = min(x0, u); y0 = min(y0, v); x1 = max(x1, u); y1 = max(y1, v); mi = min(mi, TL[j]); }
+			if (x1 - x0 > 46 || y1 - y0 > 8) nv = false;
+			ivec4 c = ivec4(x0, y0, x1 + 1, y1 + 1) * 32;
+			[[dont_unroll]] for (int i = 0; i < 8; i++) if (F[i * 16 + 9] > 1 && cruza(fbx(i), c, 0)) nv = false;
+			ML[k] = nv ? 1u : 0u; ML[512u + k] = mi; TM[k] = uint(x0) | (uint(y0) << 8u) | (uint(x1 + 1) << 16u) | (uint(y1 + 1) << 24u); }
+		barrier();
+		// idade 1 casa com o bloco que cruza a caixa antiga; o resto ocupa as fichas livres na ordem da tela (igual em todos os grupos)
+		[[dont_unroll]] for (uint k = t; k < n; k += 256u) if (ML[k] == 1u) { ivec4 c = ivec4(int(TM[k] & 255u), int((TM[k] >> 8u) & 255u), int((TM[k] >> 16u) & 255u), int(TM[k] >> 24u)) * 32; int sl = -1, q = 0;
+			[[dont_unroll]] for (uint j = 0u; j < n; j++) if (ML[j] == 1u && ML[512u + j] < ML[512u + k]) q++;
+			[[dont_unroll]] for (int i = 0; i < 8; i++) if (sl < 0 && F[i * 16 + 9] == 1 && cruza(fbx(i), c, 64)) sl = i;
+			[[dont_unroll]] for (int i = 0; i < 8; i++) if (sl < 0 && F[i * 16 + 9] == 0) { if (q == 0) sl = i; q--; }
+			if (sl >= 0) { int o = sl * 8; atomicMin(D[o], c.x - 20000); atomicMin(D[o + 1], c.y - 20000); atomicMax(D[o + 2], c.z); atomicMax(D[o + 3], c.w); } }
+		barrier(); }
+	if (t < FN && F[t * 16u + 9u] < 2) { int o = int(t) * 8;   // ficha nova (ou de idade 1): a janela e o grupo de celulas
+		if (D[o + 2] > 0) { D[o] += 20000; D[o + 1] += 20000; F[t * 16u + 14u] |= 0x10000; if (cruza(ivec4(D[o], D[o + 1], D[o + 2], D[o + 3]), bl, 0)) atomicOr(fnear, 1u << t); }
+		else atomicAnd(fnear, ~(1u << t)); }
+	barrier();
+	uint near = fnear; int RW = max(int(ext.e[0]), 1), RH = max(int(ext.e[1]), 1);
+	[[dont_unroll]] for (int i = 0; i < 8; i++) { if (((near >> uint(i)) & 1u) == 0u) continue;
+		int o = i * 16, age = F[o + 9]; bool tr = age >= 2;
+		ivec4 w = tr ? fbx(i) + ivec4(-40, -40, 40, 40) : ivec4(D[i * 8], D[i * 8 + 1], D[i * 8 + 2], D[i * 8 + 3]); w = ivec4(max(w.xy, ivec2(0)) & ~3, min(w.zw, OS));
+		ivec2 ws = max(w.zw - w.xy, ivec2(4)); int sp = ws.x * ws.y <= 90000 ? 2 : 4; ivec2 g = (ws + sp - 1) / sp; int gn = g.x * g.y; 
+		if (t == 0u) { fsw = 0u; fsx = 0u; fsy = 0u; fs2 = 0u; fe0 = 0u; feb = 0u; fen = 0u; ex0 = 99999; ey0 = 99999; ex1 = -1; ey1 = -1; }
+		barrier();
+		{ uint sw = 0u, sx = 0u, sy = 0u; ivec2 m0 = ivec2(99999), m1 = ivec2(-1);
+		[[dont_unroll]] for (int k = int(t); k < gn; k += 256) { ivec2 q = w.xy + ivec2(k % g.x, k / g.x) * sp; float a = hu(q);
+			if (a < 0.1 || fora(q)) continue;
+			uint v = uint(min(a, 1.0) * 15.0); sw += v; sx += v * uint(q.x - w.x); sy += v * uint(q.y - w.y); m0 = min(m0, q); m1 = max(m1, q); }
+		atomicAdd(fsw, sw); atomicAdd(fsx, sx); atomicAdd(fsy, sy); atomicMin(ex0, m0.x); atomicMin(ey0, m0.y); atomicMax(ex1, m1.x); atomicMax(ey1, m1.y);
+		}
+		barrier();
+		uint W = fsw; ivec2 c = W == 0u ? ivec2(0) : ivec2(round((vec2(float(fsx), float(fsy)) / float(W) + vec2(w.xy)) * 16.0));
+		ivec4 bx = ivec4(ex0, ey0, ex1 + sp, ey1 + sp); ivec2 pd = ivec2(F[o + 6], F[o + 7]), sz = ivec2(F[o + 12], F[o + 13]);
+		// HUD de outro (hudd.r) num anel a 56 px da caixa medida: o proprio so alcanca 47 px
+		if (tr && W > 0u) { ivec4 b = bx + ivec4(-56, -56, 56, 56); ivec2 bs = (b.zw - b.xy) / 24 + 2; [[dont_unroll]] for (int k = int(t); k < 2 * (bs.x + bs.y); k += 256) {
+			ivec2 u = k < 2 * bs.x ? ivec2(k >> 1, (k & 1) * (bs.y - 1)) : ivec2((k & 1) * (bs.x - 1), (k - 2 * bs.x) >> 1); ivec2 q = min(b.xy + u * 24, b.zw);
+			if (all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, OS)) && texelFetch(hdt, q / 16, 0).r > 0.5) atomicOr(fen, 1u); } }
+		ivec2 dc = ivec2(F[o + 4], F[o + 5]) - c; int ms = F[o + 14] & 0xffff;   // N = N+1 + d
+		if (ms > 50 && tr && dot(abs(vec2(dc) * 0.5 - vec2(pd) * 16.0), vec2(1.0)) < dot(abs(vec2(dc) - vec2(pd) * 16.0), vec2(1.0))) dc /= 2;   // um quadro real sem meio no caminho
+		ivec2 d = ivec2(round(vec2(dc) / 16.0)), pb = tr ? ivec2(F[o], F[o + 1]) + pd : ivec2(F[o], F[o + 1]) + pd;   // canto da caixa no N
+		ivec2 dz = abs(bx.zw - bx.xy - sz); vec2 rg = abs(vec2(pb - bx.xy) + 0.5 * vec2(sz - (bx.zw - bx.xy)) - vec2(dc) / 16.0 * (ms > 50 ? 0.0 : 1.0));
+		bool ok = W * uint(sp * sp) >= 480u && age >= 1 && all(lessThanEqual(bx.zw - bx.xy, ivec2(1400, 200))) && all(lessThanEqual(dz, ivec2(sp * 2 + 2))) && (ms > 50 || all(lessThanEqual(rg, vec2(float(sp) + 2.0)))) && all(lessThanEqual(abs(d), ivec2(160))) && (tr || ms <= 50)
+			&& bx.x > 2 && bx.y > 2 && bx.z < OS.x - 4 && bx.w < OS.y - 4 && !(tr && (any(lessThanEqual(bx.xy, w.xy)) || any(greaterThanEqual(bx.zw, w.zw))));
+		if (ok && any(notEqual(d, ivec2(0)))) {   // a imagem confirma: o N+1 deslocado bate com o N melhor que parado
+			uint a0 = 0u, ab = 0u; const int st = 1;
+			[[dont_unroll]] for (int k = int(t) * st; k < gn; k += 256 * st) { ivec2 q = w.xy + ivec2(k % g.x, k / g.x) * sp; if (hu(q) < 0.1) continue;
+				float l1 = lum(C1(q)); a0 += uint(abs(l1 - lum(C0(q))) * 4096.0); ab += uint(abs(l1 - lum(C0(q + d))) * 4096.0); }
+			atomicAdd(fe0, a0); atomicAdd(feb, ab); }
+		barrier();
+		if (ok && any(notEqual(d, ivec2(0)))) ok = float(feb) < (tr && any(notEqual(pd, ivec2(0))) ? 1.1 : 0.8) * float(fe0);
+		int seg = F[o + 10], fal = max(F[o + 11] - 1, 0); bool held = false, col = fen != 0u;
+		if (col) { age = 1; d = ivec2(0); seg = 0; fal = 6; }
+		else if (ok && fal == 0) { age = min(age + 1, 200); seg = 0; }
+		else if (tr && seg < 8 && W >= 120u && any(notEqual(pd, ivec2(0)))) { d = pd; seg++; held = true; if (!ok) bx = fbx(i); }   // a caixa do proprio icone, nunca a do que entrou na janela
+		else { d = ivec2(0); age = W < 120u || (age == 1 && F[o + 10] > 8) ? 0 : 1; seg = age == 1 ? seg + 1 : 0; }
+		if (W == 0u || fixa((bx.xy + bx.zw) / 2) || any(greaterThan(bx.zw - bx.xy, ivec2(1500, 260)))) { age = 0; d = ivec2(0); }
+		int cls = all(lessThanEqual(bx.zw - bx.xy, ivec2(128))) ? 1 : 2; bool lig = (ext.e[FS + 7u] & uint(cls)) != 0u;
+		bool anda = lig && age >= 2 && any(notEqual(d, ivec2(0))) && !(ext.e[2] < uint(RW * RH) / 4000u || ext.e[6] * 200u > uint(max(RW / 4, 1) * max(RH / 4, 1)));
+		if (t == 0u) { D[i * 8] = bx.x - sp - 2; D[i * 8 + 1] = bx.y - sp - 2; D[i * 8 + 2] = bx.z + sp + 2; D[i * 8 + 3] = bx.w + sp + 2; D[i * 8 + 4] = d.x; D[i * 8 + 5] = d.y; D[i * 8 + 6] = anda ? 1 : 0; D[i * 8 + 7] = cls;
+			uint b = uint(F[o + 15]); uint st = ui.w[402];
+			extw.e[b + 1u] = uint(c.x); extw.e[b + 2u] = uint(c.y); extw.e[b + 3u] = uint(max(bx.x, 0)) | (uint(max(bx.y, 0)) << 16u); extw.e[b + 4u] = uint(max(bx.z, 0)) | (uint(max(bx.w, 0)) << 16u);
+			extw.e[b + 5u] = W; extw.e[b + 6u] = (uint(d.x) & 0xffffu) | (uint(d.y) << 16u); extw.e[b + 7u] = uint(age) | (uint(seg) << 8u) | (uint(fal) << 16u);
+			if (atomicExchange(extw.e[b], st) != st) {   // um grupo conta por ficha
+				if (anda) { if (atomicExchange(extw.e[FS + 1u], st) != st) atomicAdd(extw.e[FS + 2u], 1u); atomicAdd(extw.e[FS + 3u], 1u); if (held) atomicAdd(extw.e[FS + 4u], 1u); atomicMax(extw.e[FS + 6u], uint(max(abs(d.x), abs(d.y)))); }
+				else if (tr && !ok && F[o + 10] + abs(pd.x) + abs(pd.y) > 0) atomicAdd(extw.e[FS + 5u], 1u); } }
+		barrier(); }
+}
+void texto2() {
+	uint t = gl_LocalInvocationIndex;
+	ivec2 bo = ivec2(gl_WorkGroupID.xy) * 64;
+	if (t == 0u) { tw = 0u; tn = 0u; txx = 0u; te0 = 0u; tsx = 0; tsy = 0; tok = 0; tbx0 = 9999; tby0 = 9999; tbx1 = -1; tby1 = -1; }
+	if (t < 49u) tacc[t] = 0u;
+	barrier();
+	bool m2 = ext.e[38] == 0x54584632u || ico, on = (m2 || ext.e[38] == 0x54584631u) && ui.w[408] != 0u && ui.w[407] == 4u && ext.e[31] != 0x50414E31u && !(ext.e[40] == 0x4C505A31u && uintBitsToFloat(ext.e[21]) >= 0.5);
+	int RW = max(int(ext.e[0]), 1), RH = max(int(ext.e[1]), 1);
+	if (ext.e[2] < uint(RW * RH) / 4000u || ext.e[6] * 200u > uint(max(RW / 4, 1) * max(RH / 4, 1))) on = false;   // parado/lixo: o gmont copiou o N+1
+	if (!on) return;   // uniforme no grupo
+	// aviso a ate 80 px deste bloco (d <= 64: o meio fica a <= 32)
+	[[dont_unroll]] for (uint i = t; i < (ico ? 484u : 196u); i += 256u) { int w = ico ? 22 : 14, z = ico ? 9 : 5;   // icone: d <= 128
+		ivec2 q = bo + ivec2(int(i) % w - z, int(i) / w - z) * 16 + 8; if (all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, OS)) && hmb(q)) atomicOr(tw, 1u); }
+	barrier();
+	if (tw == 0u) return;
+	vec2 s = vec2(RW, RH) / vec2(OS); float kk = float(RW) / float(max(EWV, 1));
+	float dl = ico ? 128.0 : 64.0, db4 = 16.0 / dl;   // limite do d e 1/caixa da moda
+	ivec2 d0;
+	if (!m2) {
+		[[dont_unroll]] for (uint i = t; i < 32400u; i += 256u) { ivec2 b = ivec2(int(i % 240u), int(i / 240u));
+			if (texelFetch(hdt, b, 0).b <= 0.5) continue;
+			ivec2 r = clamp(ivec2(round((vec2(b * 16 + 8) + 0.5) * s - 0.5)), ivec2(0), ivec2(RW - 1, RH - 1));
+			vec2 m = texelFetch(mvt, r, 0).xy * kk / s; if (any(isnan(m)) || any(isinf(m))) m = vec2(0.0);
+			ivec2 mi = ivec2(round(clamp(m, vec2(-64.0), vec2(64.0)) * 4.0));
+			atomicMin(tbx0, b.x); atomicMin(tby0, b.y); atomicMax(tbx1, b.x); atomicMax(tby1, b.y);
+			atomicAdd(tn, 1u); atomicAdd(tsx, mi.x); atomicAdd(tsy, mi.y); atomicAdd(txx, uint(mi.x * mi.x + mi.y * mi.y)); }
+		barrier();
+		float n = float(tn);
+		vec2 mu = vec2(float(tsx), float(tsy)) / (4.0 * max(n, 1.0));
+		float va = float(txx) / (16.0 * max(n, 1.0)) - dot(mu, mu);
+		if (tn == 0u || va > 9.0) return;   // sem aviso ou mais de um movimento
+		d0 = ivec2(round(mu));
+	} else {
+		// (RC21) so os blocos do aviso. Uma varredura so: os blocos "anda com o mundo" fora das zonas fixas do HUD e do minimapa vao para
+		// a lista TL (indice + vetor em 1/4 px + valido = vetor finito abaixo de 63 px); a moda do vetor (ML = 32x32 caixas de 4 px,
+		// janela 2x2), o centro dos validos da janela, o grupo a +-3 px dele (media e caixa) e a caixa crescida pelos vizinhos da lista
+		for (uint k = t; k < 1024u; k += 256u) ML[k] = 0u;
+		if (t == 0u) { tpk = 0u; tcx = 0; tcy = 0; trs = 0u; tln = 0u; }
+		barrier();
+		[[dont_unroll]] for (uint i = t; i < 32400u; i += 256u) { ivec2 b = ivec2(int(i % 240u), int(i / 240u));
+			if (!hmk(texelFetch(hdt, b, 0))) continue;
+			ivec2 c = b * 16 + 8;
+			if (fora(c) || (c.x < 900 && c.y < 260) || (c.x >= 2900 && c.y < 330) || (c.x < 900 && c.y >= 1560)) continue;
+			ivec2 r = clamp(ivec2(round((vec2(c) + 0.5) * s - 0.5)), ivec2(0), ivec2(RW - 1, RH - 1));
+			vec2 m = texelFetch(mvt, r, 0).xy * kk / s;
+			bool ok = !(any(isnan(m)) || any(isinf(m)) || any(greaterThanEqual(abs(m), vec2(dl - 1.0))));
+			ivec2 mi = ok ? ivec2(round(m * 4.0)) : ivec2(0);
+			uint k = atomicAdd(tln, 1u); if (k < 1024u) TL[k] = i | (ok ? 0x8000u : 0u);
+			if (k < 1024u) TM[k] = uint(mi.x + 512) | (uint(mi.y + 512) << 16u);
+			if (ok) { ivec2 bn = clamp(ivec2(floor((m + dl) * db4)), ivec2(0), ivec2(31)); atomicAdd(ML[bn.y * 32 + bn.x], 1u); atomicAdd(tn, 1u); } }
+		barrier();
+		if (tn == 0u || tln > 1024u) return;   // so HUD fixo / minimapa / vetor no limite (ou aviso grande demais): nao e aviso (sem contagem)
+		uint nl = tln;
+		[[dont_unroll]] for (uint k = t; k < 961u; k += 256u) { uint wx = k % 31u, wy = k / 31u, w0 = wy * 32u + wx;
+			uint sm = ML[w0] + ML[w0 + 1u] + ML[w0 + 32u] + ML[w0 + 33u]; if (sm != 0u) atomicMax(tpk, (sm << 10u) | k); }
+		barrier();
+		uint pw = tpk & 1023u; ivec2 wlo = ivec2(int(pw % 31u), int(pw / 31u));
+		for (uint k = t; k < nl; k += 256u) { if ((TL[k] & 0x8000u) == 0u) continue;
+			ivec2 mi = ivec2(int(TM[k] & 0xffffu) - 512, int(TM[k] >> 16u) - 512);
+			ivec2 bn = clamp(ivec2(floor((vec2(mi) * 0.25 + dl) * db4)), ivec2(0), ivec2(31));
+			if (any(lessThan(bn, wlo)) || any(greaterThan(bn, wlo + 1))) continue;
+			atomicAdd(trs, 1u); atomicAdd(tcx, mi.x); atomicAdd(tcy, mi.y); }
+		barrier();
+		vec2 cc = vec2(float(tcx), float(tcy)) / max(float(trs), 1.0);   // centro do pico (1/4 px)
+		if (t == 0u) { tn = 0u; tsx = 0; tsy = 0; }
+		barrier();
+		for (uint k = t; k < nl; k += 256u) { if ((TL[k] & 0x8000u) == 0u) continue;
+			ivec2 mi = ivec2(int(TM[k] & 0xffffu) - 512, int(TM[k] >> 16u) - 512); if (any(greaterThan(abs(vec2(mi) - cc), vec2(12.0)))) continue;
+			ivec2 b = ivec2(int((TL[k] & 0x7fffu) % 240u), int((TL[k] & 0x7fffu) / 240u));
+			atomicMin(tbx0, b.x); atomicMin(tby0, b.y); atomicMax(tbx1, b.x); atomicMax(tby1, b.y);
+			atomicAdd(tn, 1u); atomicAdd(tsx, mi.x); atomicAdd(tsy, mi.y); }
+		barrier();
+		d0 = ivec2(round(vec2(float(tsx), float(tsy)) / (4.0 * max(float(tn), 1.0))));
+		if (tn == 0u) return;
+		// a caixa do aviso cresce pelos blocos da lista a ate 128 px (qualquer vetor): letras sobre outro fundo continuam do aviso
+		if (t == 0u) { ex0 = tbx0; ey0 = tby0; ex1 = tbx1; ey1 = tby1; }
+		barrier();
+		for (uint k = t; k < nl; k += 256u) { ivec2 b = ivec2(int((TL[k] & 0x7fffu) % 240u), int((TL[k] & 0x7fffu) / 240u));
+			if (ico || b.x < tbx0 - 8 || b.x > tbx1 + 8 || b.y < tby0 - 8 || b.y > tby1 + 8) continue;
+			atomicMin(ex0, b.x); atomicMin(ey0, b.y); atomicMax(ex1, b.x); atomicMax(ey1, b.y); }
+		barrier();
+		if (t == 0u) { tbx0 = ex0; tby0 = ey0; tbx1 = ex1; tby1 = ey1; }
+		barrier();
+	}
+	[[dont_unroll]] for (uint i = t; i < 32400u; i += 256u) { ivec2 b = ivec2(int(i % 240u), int(i / 240u));
+		if (!hmk(texelFetch(hdt, b, 0)) || (ico && (b.x < tbx0 || b.x > tbx1 || b.y < tby0 || b.y > tby1))) continue;
+		[[dont_unroll]] for (int j = 0; j < 16; j++) { ivec2 q = b * 16 + ivec2(j & 3, j >> 2) * 4 + 2;
+			if (hu(q) < 0.5 || fora(q)) continue;
+			float l1 = lum(C1(q)); atomicAdd(te0, uint(min(abs(l1 - lum(C0(q))), 1.0) * 4096.0)); atomicAdd(tw, 2u);
+			[[dont_unroll]] for (int r = 0; r < 49; r++) atomicAdd(tacc[r], uint(min(abs(l1 - lum(C0(q + d0 + ivec2(r % 7 - 3, r / 7 - 3)))), 1.0) * 4096.0)); } }
+	barrier();
+	if (t == 0u) { uint ns = tw >> 1u, b = 0u;
+		[[dont_unroll]] for (uint r = 1u; r < 49u; r++) if (tacc[r] < tacc[b]) b = r;
+		uint b2 = 0xffffffffu; ivec2 db = ivec2(int(b % 7u) - 3, int(b / 7u) - 3);
+		[[dont_unroll]] for (uint r = 0u; r < 49u; r++) { ivec2 dr = ivec2(int(r % 7u) - 3, int(r / 7u) - 3); if (max(abs(dr.x - db.x), abs(dr.y - db.y)) >= (m2 ? 3 : 2)) b2 = min(b2, tacc[r]); }
+		float eb = float(tacc[b]) / (4096.0 * float(max(ns, 1u))), e0 = float(te0) / (4096.0 * float(max(ns, 1u)));
+		ivec2 d = d0 + db;
+		tok = (ns >= 8u && eb < 0.1 && eb < 0.5 * e0 && float(b2) >= (m2 ? 1.15 : 1.25) * float(tacc[b]) && (d.x != 0 || d.y != 0) && all(lessThanEqual(abs(d), ivec2(int(dl))))) ? 1 : 0;
+		td = d;
+		// (RC21) contador do modo 2 (EXT 232 = carimbo do quadro: um grupo conta por quadro; 233 quadros com aviso; 234 aplicado; 235 poucas
+		// amostras; 236 erro alto; 237 ambiguo; 238 d = 0 ou > 64; 239/240 soma de d; 241 soma do erro x1000). O mihawk le e zera por segundo.
+		if (m2) { uint st = ui.w[402]; if (atomicExchange(extw.e[232], st) != st) {
+			uint rs = tok != 0 ? 234u : ns < 8u ? 235u : !(eb < 0.1 && eb < 0.5 * e0) ? 236u : float(b2) < 1.15 * float(tacc[b]) ? 237u : 238u;
+			atomicAdd(extw.e[233], 1u); atomicAdd(extw.e[rs], 1u); atomicAdd(extw.e[239], uint(d.x)); atomicAdd(extw.e[240], uint(d.y)); atomicAdd(extw.e[241], uint(min(eb, 4.0) * 1000.0)); } } }
+	barrier();
+}
+bool htf(ivec2 q) { int o = fsl * 8; return q.x >= D[o] && q.y >= D[o + 1] && q.x < D[o + 2] && q.y < D[o + 3] && hu(q) >= 0.02; }
+bool htg(ivec2 q) { int o = fsl * 8; if (q.x < D[o] - 3 || q.y < D[o + 1] - 3 || q.x >= D[o + 2] + 3 || q.y >= D[o + 3] + 3) return false;   // fundo: com 3 px de folga (borda macia do HUD)
+	[[dont_unroll]] for (int j = 0; j < 9; j++) if (hu(q + ivec2(j % 3 - 1, j / 3 - 1) * 3) >= 0.02) return true; return false; }
+void compor(ivec2 d, bool m2) {
+	uint t = gl_LocalInvocationIndex; ivec2 bo = ivec2(gl_WorkGroupID.xy) * 64, hd = ivec2(floor(vec2(d) * 0.5 + 0.5));
+	int RW = max(int(ext.e[0]), 1), RH = max(int(ext.e[1]), 1); vec2 s = vec2(RW, RH) / vec2(OS); float kk = float(RW) / float(max(EWV, 1));
+	[[dont_unroll]] for (int j = 0; j < 16; j++) {
+		ivec2 p = bo + ivec2(int(t & 15u), int(t >> 4u)) * 4 + ivec2(j & 3, j >> 2);
+		if (any(greaterThanEqual(p, OS)) || fora(p)) continue;
+		ivec2 q1 = p - hd;
+		// no aviso do meio: o N+1 inteiro. Em volta, onde o gmont deixou o N+1 parado porque a amostra cairia no aviso (do N+1 ou do N)
+		// ou onde o aviso estava: o fundo pelo vetor do jogo do proprio pixel, do N+1 se ali nao tem aviso, senao do N; os dois com
+		// aviso: N+1 e N levados pelo d (nenhum dos dois tem o aviso ali)
+		ivec2 r = clamp(ivec2(round((vec2(p) + 0.5) * s - 0.5)), ivec2(0), ivec2(RW - 1, RH - 1));
+		vec2 mb = texelFetch(mvt, r, 0).xy * kk / s; if (any(isnan(mb)) || any(isinf(mb))) mb = vec2(0.0);
+		ivec2 mi = ivec2(round(clamp(mb, vec2(-256.0), vec2(256.0)))), hb = ivec2(floor(vec2(mi) * 0.5 + 0.5));
+		uint hb5 = 0u;   // (RC21d) os 5 pontos num laco so (1 copia do codigo): p - hb, p - hb + mi - d, p, p - d, q1
+		[[dont_unroll]] for (int k = 0; k < 5; k++) { ivec2 q = k == 0 ? p - hb : k == 1 ? p - hb + mi - d : k == 2 ? p : k == 3 ? p - d : q1; if (ico && fon2 && k < 4 ? htg(q) : htx(q)) hb5 |= 1u << k; }
+		bool t1 = (hb5 & 1u) != 0u, t0 = (hb5 & 2u) != 0u, tp = (hb5 & 4u) != 0u, td1 = (hb5 & 8u) != 0u, tq = (hb5 & 16u) != 0u;
+		// modo 1: so apaga o aviso do N (no lugar ou na amostra do N pelo vetor do pixel): fica o N+1 no lugar, como o real
+		if (!m2) { if (!tp && (t0 || td1)) imageStore(outi, p, vec4(C1(p), 1.0)); continue; }
+		if (fora(q1)) continue;
+		vec3 o;
+		if (tq) o = C1(q1);
+		else if (t1 || t0 || tp || td1) o = !t1 ? C1(p - hb) : !t0 ? C0(p - hb + mi) : 0.5 * (C1(q1) + C0(q1 + d));
+		else continue;
+		imageStore(outi, p, vec4(o, 1.0));
+	}
+}
+void main() {
+	// (RC21f) icone_firme: primeiro as fichas; um bloco perto de uma ficha que existe nao passa pelo caminho antigo (um dono so)
+	bool fo = fon(), dono = false, avs = false; int kn = 0;
+	if (fo) { firme(); barrier(); [[dont_unroll]] for (int i = 0; i < 8; i++) if (((fnear >> uint(i)) & 1u) != 0u && (F[i * 16 + 9] >= 2 || D[i * 8 + 6] != 0) && (ext.e[FS + 7u] & uint(D[i * 8 + 7])) != 0u) { dono = true; if (D[i * 8 + 6] != 0 && D[i * 8 + 7] == 2) avs = true; } }
+	if (!dono) icones();
+	kn = ext.e[38] == 0x54584631u && (ext.e[107] & 1u) != 0u && !(fo && (ext.e[FS + 7u] & 1u) != 0u) ? 2 : 1;   // o aviso/texto passa sempre igual; o icone da ficha vem por cima
+	if (dono) kn = 9;
+	[[dont_unroll]] for (int k = avs ? 1 : 0; k < kn; k++) { bool go, m2 = true; ivec2 d;
+		if (dono && k > 0) { ico = true; fon2 = true; fsl = k - 1; go = D[fsl * 8 + 6] != 0 && ((fnear >> uint(fsl)) & 1u) != 0u; d = ivec2(D[fsl * 8 + 4], D[fsl * 8 + 5]); }
+		else { ico = k == 1; memoryBarrierImage(); barrier(); texto2(); go = tok != 0; d = td; m2 = ico || ext.e[38] == 0x54584632u; }
+		if (go) compor(d, m2); }
+	if ((ext.e[107] & 2u) == 0u) return;
+	memoryBarrierImage(); barrier();   // o bloco deste grupo ja esta escrito (cada grupo so escreve o proprio bloco)
+	uint t = gl_LocalInvocationIndex;
+	ivec2 q = ivec2(gl_WorkGroupID.xy) * 16 + ivec2(int(t & 15u), int(t >> 4u));   // 960x540: 1 a cada 4 px do 4K
+	if (q.x < 960 && q.y < 540) { ivec2 o = q * 4;
+		imageStore(k15, q, vec4(clamp(C0(o), 0.0, 1.0), 1.0)); imageStore(k16, q, vec4(clamp(C1(o), 0.0, 1.0), 1.0));
+		imageStore(k17, q, vec4(clamp(imageLoad(outi, o).rgb, 0.0, 1.0), 1.0));
+		vec4 u = texelFetch(uit, o, 0); imageStore(k21, q, vec4(clamp(u.a, 0.0, 1.0), clamp(maxc(u.rgb), 0.0, 1.0), 0.0, 1.0)); }
+	uint gi = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 256u + t, gn = gl_NumWorkGroups.x * gl_NumWorkGroups.y * 256u;
+	ivec2 gs = textureSize(mvt, 0), ds = textureSize(dpt, 0);
+	for (uint i = gi; i < 1152u * 656u; i += gn) { ivec2 r = ivec2(int(i % 1152u), int(i / 1152u)), sr = r * 2;
+		if (sr.x < gs.x && sr.y < gs.y) imageStore(k18, r, unpackUnorm4x8(packHalf2x16(texelFetch(mvt, sr, 0).xy)));
+		if (sr.x < ds.x && sr.y < ds.y) imageStore(k19, r, vec4(texelFetch(dpt, sr, 0).x)); }
+}

@@ -1,0 +1,35 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "lt_common.glsl"
+// XRS Lite: camera-only vector of every Q pixel (CQ, rg16f, Q px, same direction as the game vector: q of N+1 was at
+// q + CQ(q) in N). (TEST84-LITE) From the GAME's camera pair N+1 -> N chosen by lt_cj (R, T in LCJ[0..11], state LCJ[12]) with
+// the depth of N+1: P = (x, y, 1) / Z, Q = R P + T, CQ = f Q.xy / Q.z - f (x, y), f = 0.5208 x 960 (sky: no T).
+// No game camera this frame (state 0): CQ = the game vector itself (the standard XRS uses the game's vectors as they are).
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D dpt;   // depth of N+1 (inverted Z)
+layout(std430, binding = 1) readonly buffer EXTB { uint e[]; } ext;
+layout(std430, binding = 2) readonly buffer LCJ { uint r[]; } cj;   // lt_cj
+layout(binding = 3, rg16f) uniform writeonly image2D cq;
+layout(std430, binding = 4) readonly buffer UIB { uint w[]; } ui;
+layout(binding = 5) uniform texture2D mvt;   // game vectors (fallback)
+void main() {
+	ivec2 q = ivec2(gl_GlobalInvocationID.xy); if (q.x >= QS.x || q.y >= QS.y) return;
+	LT_GATE(ui);
+	vec2 RS = LT_RS(ext);
+	ivec2 tx = clamp(ivec2(floor(vec2(q) * RS / vec2(QS))), ivec2(0), ivec2(RS) - 1);
+	vec2 c;
+	if (cj.r[12] != 0x434A4F4Bu) c = texelFetch(mvt, tx, 0).xy * LT_MV2Q;
+	else {
+		mat3 R = transpose(mat3(uintBitsToFloat(cj.r[0]), uintBitsToFloat(cj.r[1]), uintBitsToFloat(cj.r[2]), uintBitsToFloat(cj.r[3]), uintBitsToFloat(cj.r[4]),
+		                        uintBitsToFloat(cj.r[5]), uintBitsToFloat(cj.r[6]), uintBitsToFloat(cj.r[7]), uintBitsToFloat(cj.r[8])));   // stored row major
+		vec3 T = vec3(uintBitsToFloat(cj.r[9]), uintBitsToFloat(cj.r[10]), uintBitsToFloat(cj.r[11]));
+		float Z = texelFetch(dpt, tx, 0).x; bool sky = !(Z > 0.0);
+		float fr = 0.5208 * float(QS.x); vec2 xy = (vec2(q) + 0.5 - vec2(QS) * 0.5) / fr;
+		vec3 P = vec3(xy, 1.0) / (sky ? 1.0 : Z), Q = R * P + (sky ? vec3(0.0) : T);
+		c = Q.z > 1e-6 ? fr * (Q.xy / Q.z - xy) : vec2(0.0);
+	}
+	if (any(isnan(c)) || any(isinf(c))) c = vec2(0.0);
+	imageStore(cq, q, vec4(clamp(c, vec2(-4000.0), vec2(4000.0)), 0.0, 0.0));
+}

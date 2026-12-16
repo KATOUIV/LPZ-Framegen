@@ -1,0 +1,57 @@
+// XRS Sync - HUD proximity map, 240x135 (16 px blocks).
+// r = HUD within 2 blocks; g = HUD zone weight (rings of 64 px in 8 directions); b = HUD that moves
+// with the world (copied from vg_sync_hudm); (RC21d) a = that HUD is text or a panel
+// (cb_ic, texto_fix 1: stays whole from N+1); a = 0 with b = 1: small world icon on its own (cb_ic moves it half way).
+// In: vg_sync_hudm output, UI. Out: rgba8 240x135.
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+layout(binding = 0) uniform texture2D hmt;   // vg_sync_hudm
+#ifdef MEIO
+#define UIRO
+#else
+#define UIRO readonly
+#endif
+layout(std430, binding = 1) UIRO buffer UIB { uint w[]; } ui;
+layout(binding = 2, rgba8) uniform writeonly image2D outd;
+bool hm(ivec2 b) { return texelFetch(hmt, clamp(b, ivec2(0), ivec2(OQ16W - 1, OQ16H - 1)), 0).r > 0.5; }
+bool wm(ivec2 b) { return texelFetch(hmt, clamp(b, ivec2(0), ivec2(OQ16W - 1, OQ16H - 1)), 0).g > 0.5; }
+// Text/panel: the run of HUD blocks through b (+-1 line, gaps up to 2 blocks) is 8 blocks wide or more (128 px at 4K: button + word,
+// minimap, card) or 10 high. A game icon is 3 to 5 blocks. All the HUD counts, not only the blocks marked as world.
+bool big(ivec2 b) {
+	if (b.x < PXI(45) && b.y >= PXI(106)) return true;   // minimap corner: cb_ic does not touch it
+	[[dont_unroll]] for (int ax = 0; ax < 2; ax++) { ivec2 u = ax == 0 ? ivec2(1, 0) : ivec2(0, 1), v = u.yx; int e = 1, lim = ax == 0 ? PXI(8) : PXI(10);
+		[[dont_unroll]] for (int sd = -1; sd <= 1; sd += 2) { int g = 0;
+			[[dont_unroll]] for (int d = 1; d <= 12 && g <= 2 && e < lim; d++) { ivec2 c = b + u * (sd * d); if (hm(c) || hm(c + v) || hm(c - v)) { e += g + 1; g = 0; } else g++; } }
+		if (e >= lim) return true; }
+	return false; }
+void main() {
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	if (p.x >= OQ16W + min(pc.EW, 0) || p.y >= OQ16H) return;
+	if (ui.w[408] == 0u || ui.w[407] != 4u) return;
+#ifdef MEIO   // (RC25 meio_leve 16; its own 64-byte line: no earlier pass of the list has it in the scalar cache) UI 464 = this mid list's start stamp when some HUD block moves with the world (gmont3)
+	if (wm(p)) ui.w[464] = ui.w[402];
+#endif
+	float nr = 0.0;
+	for (int j = 0; j < 25 && nr == 0.0; j++) if (hm(p + ivec2(j % 5 - 2, j / 5 - 2))) nr = 1.0;
+	float z = 0.0;
+	if ((ui.w[501] & 1u) != 0u)   // zone only when the HUD guard option is on
+	for (int r = 1; r <= 4 && z == 0.0; r++)
+		for (int j = 0; j < 8; j++) {
+			ivec2 d = ivec2(j == 0 || j == 4 ? 0 : (j < 4 ? 1 : -1), j == 2 || j == 6 ? 0 : (j > 2 && j < 6 ? -1 : 1));
+			if (hm(p + d * (PXI(4) * r))) { z = 1.0 - float(r - 1) / 4.0; break; }
+		}
+	float tx = 0.0;
+	if (wm(p)) {
+#if OUT_W == 3840
+		// glued rule: a text/panel block within 4 blocks (64 px) makes the icon part of it (one piece, whole from N+1)
+		[[dont_unroll]] for (int j = 0; j < 82 && tx == 0.0; j++) { ivec2 c = j == 0 ? p : p + ivec2((j - 1) % 9 - 4, (j - 1) / 9 - 4); if (hm(c) && big(c)) tx = 1.0; }
+#else
+		tx = 1.0;   // the icon pass is 4K only
+#endif
+	}
+	imageStore(outd, p, vec4(nr, z, texelFetch(hmt, p, 0).g, tx));
+}

@@ -1,0 +1,92 @@
+// XRS Sync - full-screen map and menus at 60 fps (single workgroup). Only when the scene is static
+// (no motion vectors: pause menu, big map). Fits a similarity transform (zoom + rotation + translation)
+// between N and N+1 over the whole screen: coarse search, fine search, then a robust 4-parameter
+// Gauss-Newton. Result in EXT[28] angle, EXT[29..30] translation, EXT[7] zoom - 1, EXT[31] valid tag.
+// In: prev/cur frames, EXT, UI. Out: EXT words above.
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(binding = 0) uniform sampler samp;
+layout(binding = 1) uniform texture2D prevt;   // previous frame (N)
+layout(binding = 2) uniform texture2D curt;   // current frame (N+1)
+layout(std430, binding = 3) buffer EXTB { uint e[]; } ext;
+layout(std430, binding = 4) readonly buffer UIB { uint w[]; } ui;
+const vec2 OS = vec2(OUT_W, OUT_H);
+const vec2 R0 = vec2(OPX(160), OPX(160)), R1 = vec2(OUT_W - OPX(160), OUT_H - OPX(160)), RC = vec2(OUT_W / 2, OUT_H / 2);
+shared float sh[64 * 14];
+shared vec4 sb[64];
+shared float sa[288];   // luma of N at the coarse-search points
+float L(texture2D t, vec2 p) { return dot(textureLod(sampler2D(t, samp), (p + 0.5) / OS, 0.0).rgb, vec3(0.299, 0.587, 0.114)); }
+vec2 pt(int i) { return R0 + (vec2(float(i % 48), float(i / 48)) + 0.5) * (R1 - R0) / vec2(48.0, 24.0); }
+// p in N -> N+1: RC + (1 + sc) R(th) (p - RC) + t
+vec2 Wp(vec2 p, float sc, float th, vec2 t) { vec2 d = p - RC; float c = cos(th), s = sin(th); return (1.0 + sc) * vec2(c * d.x - s * d.y, s * d.x + c * d.y) + RC + t; }
+float zoomc(uint z) { return (float(z) - 2.0) * 0.03; }   // -6%, -3%, 0, +3%, +6%
+void main() {
+	if (gl_WorkGroupID.x + gl_WorkGroupID.y != 0u || pc.EW == 0x7fffffff) return;
+	if (ui.w[408] == 0u || ui.w[407] != 4u) return;
+	int RW = max(int(ext.e[0]), 1), RH = max(int(ext.e[1]), 1);
+	if (!(ext.e[2] < uint(RW * RH) / 4000u) || (ui.w[11] & 2u) != 0u) {   // UI word 11 bit 1: option turned off in the menu
+	 if (gl_LocalInvocationID.x + gl_LocalInvocationID.y == 0u) ext.e[31] = 0u; return; }   // static scene only
+	uint li = gl_LocalInvocationID.x + 8u * gl_LocalInvocationID.y;
+	for (uint i = li; i < 288u; i += 64u) sa[i] = L(prevt, pt(int(i) * 4));
+	barrier();
+	// 1) coarse: 5 zooms x 17x17 translations (step 16)
+	vec4 best = vec4(1e9, 0.0, 0.0, 0.0);
+	for (uint c = li; c < 5u * 289u; c += 64u) {
+		uint z = c / 289u, cc = c % 289u; float sc = zoomc(z);
+		vec2 t = vec2(float(int(cc % 17u) - 8), float(int(cc / 17u) - 8)) * PXS(16.0); float e = 0.0;
+		for (int i = 0; i < 288; i++) e += abs(L(curt, Wp(pt(i * 4), sc, 0.0, t)) - sa[i]);
+		if (e < best.x) best = vec4(e, t, sc);
+	}
+	sb[li] = best; barrier();
+	for (uint s = 32u; s > 0u; s >>= 1) { if (li < s && sb[li + s].x < sb[li].x) sb[li] = sb[li + s]; barrier(); }
+	vec4 b0 = sb[0]; barrier();
+	// 2) fine: 3 zooms (+-1.5%) x 7x7 translations (step 4)
+	best = vec4(1e9, b0.yz, b0.w);
+	for (uint c = li; c < 3u * 49u; c += 64u) {
+		uint z = c / 49u, cc = c % 49u; float sc = b0.w + (float(z) - 1.0) * 0.015;
+		vec2 t = b0.yz + vec2(float(int(cc % 7u) - 3), float(int(cc / 7u) - 3)) * PXS(4.0); float e = 0.0;
+		for (int i = 0; i < 288; i++) e += abs(L(curt, Wp(pt(i * 4), sc, 0.0, t)) - sa[i]);
+		if (e < best.x) best = vec4(e, t, sc);
+	}
+	sb[li] = best; barrier();
+	for (uint s = 32u; s > 0u; s >>= 1) { if (li < s && sb[li + s].x < sb[li].x) sb[li] = sb[li + s]; barrier(); }
+	vec2 t = sb[0].yz; float sc = sb[0].w, th = 0.0;
+	barrier();
+	// 3) Gauss-Newton on (sc, th, tx, ty); from the 2nd round on, points with a large residual are dropped
+	for (int it = 0; it < 5; it++) {
+		float a[14]; for (int j = 0; j < 14; j++) a[j] = 0.0;
+		for (int i = int(li); i < 1152; i += 64) {
+			vec2 p = pt(i), q = Wp(p, sc, th, t); float A = L(prevt, p), B = L(curt, q); float r = A - B;
+			if (it > 0 && abs(r) > 0.08) continue;
+			float bx = 0.5 * (L(curt, q + vec2(1.0, 0.0)) - L(curt, q - vec2(1.0, 0.0))), by = 0.5 * (L(curt, q + vec2(0.0, 1.0)) - L(curt, q - vec2(0.0, 1.0)));
+			vec2 d = p - RC; float c = cos(th), s = sin(th);
+			vec2 rd = vec2(c * d.x - s * d.y, s * d.x + c * d.y), rp = (1.0 + sc) * vec2(-s * d.x - c * d.y, c * d.x - s * d.y);
+			vec4 J = vec4(bx * rd.x + by * rd.y, bx * rp.x + by * rp.y, bx, by);
+			a[0] += J.x * J.x; a[1] += J.x * J.y; a[2] += J.x * J.z; a[3] += J.x * J.w; a[4] += J.y * J.y; a[5] += J.y * J.z; a[6] += J.y * J.w;
+			a[7] += J.z * J.z; a[8] += J.z * J.w; a[9] += J.w * J.w; a[10] += J.x * r; a[11] += J.y * r; a[12] += J.z * r; a[13] += J.w * r;
+		}
+		for (int j = 0; j < 14; j++) sh[j * 64 + int(li)] = a[j];
+		barrier();
+		for (uint s = 32u; s > 0u; s >>= 1) { if (li < s) for (int j = 0; j < 14; j++) sh[j * 64 + int(li)] += sh[j * 64 + int(li + s)]; barrier(); }
+		mat4 H = mat4(sh[0] + 1e-2, sh[64], sh[128], sh[192], sh[64], sh[256] + 1e-2, sh[320], sh[384], sh[128], sh[320], sh[448] + 1e-6, sh[512],
+		              sh[192], sh[384], sh[512], sh[576] + 1e-6);
+		vec4 g = vec4(sh[640], sh[704], sh[768], sh[832]);
+		barrier();
+		if (it == 4) break;
+		vec4 dp = inverse(H) * g;
+		if (!(abs(dp.x) < 0.05 && abs(dp.y) < 0.05 && abs(dp.z) < PXS(16.0) && abs(dp.w) < PXS(16.0))) break;
+		sc += dp.x; th += dp.y; t += dp.zw;
+	}
+	if (li == 0u) {
+		// Validate only on points that changed between N and N+1.
+		float ef = 0.0, ez = 0.0; int nm = 0;
+		for (int i = 0; i < 1152; i += 2) { vec2 p = pt(i); float A = L(prevt, p), Z = L(curt, p); if (abs(Z - A) < 0.02) continue;
+			nm++; ef += min(abs(L(curt, Wp(p, sc, th, t)) - A), 0.15); ez += min(abs(Z - A), 0.15); }
+		bool ok = nm >= 24 && ef < 0.6 * ez && abs(th) < 0.05 && abs(sc) < 0.1 && all(lessThan(abs(t), vec2(PXS(220.0)))) && (dot(t, t) > 0.25 || abs(sc) > 0.0005);
+		ext.e[28] = floatBitsToUint(th); ext.e[29] = floatBitsToUint(t.x); ext.e[30] = floatBitsToUint(t.y); ext.e[7] = floatBitsToUint(sc);
+		ext.e[31] = ok ? 0x50414E31u : 0u;
+	}
+}

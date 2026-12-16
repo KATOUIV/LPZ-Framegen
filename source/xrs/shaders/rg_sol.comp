@@ -1,0 +1,128 @@
+// Backlight fix: where a bright highlight shines through a silhouette close to the camera, a generated pixel
+// darker than the average of the two real frames (aligned by the game vector) is raised to that average, so the
+// highlight does not flicker between real and generated frames.
+// Inputs: previous/current frame, motion vectors, depth, EXTB, zone map (rg_solz). Output: generated frame (in place).
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+// (TEST94) output size: same macros as lpz_out.glsl (this file has no includes; 4K defaults = today's code)
+#ifndef OUT_W
+#define OUT_W 3840
+#define OUT_H 2160
+#endif
+#define OQ16W (OUT_W / 16)
+#define OQ16H ((OUT_H + 15) / 16)
+// (RC3) lengths/areas in 4K pixels at the smaller outputs: same macros as lpz_out.glsl
+#if OUT_W == 3840
+#define PXS(x) (x)
+#define PXI(x) (x)
+#define PXA(x) (x)
+#else
+#define PXS(x) ((x) * (float(OUT_W) / 3840.0))
+#define PXI(x) (((x) * OUT_W + 1920) / 3840)
+#define PXA(x) ((((x) * OUT_W) / 3840) * OUT_W / 3840)
+#endif
+// (RC5) minimap at 30 at the smaller outputs (native 1080p/1440p): inside the minimap rectangle of vg_sync_gmont ([84,648) x
+// [1772,2078) of 4K, scaled) the generated frame is the real N+1 and no later pass writes there (it trailed and flickered at
+// native 1080p, also when the HUD layer misses it). GSTORE = imageStore of the generated frame that skips that rectangle.
+// At 4K both are absent / plain imageStore (same SPIR-V).
+#if OUT_W == 3840
+#define GSTORE(i, p, v) imageStore(i, p, v)
+#else
+#define MM30(p) ((p).x >= (OUT_W * 84 / 3840) && (p).x < (OUT_W * 648 / 3840) && (p).y >= (OUT_W * 1772 / 3840) && (p).y < (OUT_W * 2078 / 3840))
+#define GSTORE(i, p, v) { if (!MM30(p)) imageStore(i, p, v); }
+#endif
+layout(binding = 0) uniform sampler samp;
+layout(binding = 1) uniform texture2D prevt;
+layout(binding = 2) uniform texture2D curt;
+layout(binding = 3) uniform texture2D mvt;
+layout(binding = 4) uniform texture2D dpt;
+layout(std430, binding = 5) readonly buffer EXTB { uint e[]; } ext;
+layout(binding = 6, rgba8) uniform image2D outi;
+layout(binding = 7) uniform texture2D zst;   // zone map (rg_solz, 240x135)
+layout(push_constant) uniform PC { int EW, EH; } pc;
+// Clean-frame reads. The counter/menu is drawn into the real frames before they reach this pass, so both
+// source frames carry UI pixels. EXTB keeps two slots (e[1010] & 1 = slot of the current frame):
+// e[1000 + 2v] what was drawn (1 counter, 2 panel), e[1001 + 2v] counter x origin, e[1012/1013 + 2v] panel box,
+// and a 2x2-pixel bit mask of the counter glyphs at e[1024 + v * 7424]. A masked pixel is read from the other
+// frame when it is clean there, else from clean neighbours; panel pixels use the nearest point outside the box.
+uint pv_sc() { return ext.e[1010] & 1u; }
+uvec4 pv_box(uint v) { uint a = ext.e[1012u + 2u * v], c = ext.e[1013u + 2u * v]; return uvec4(a & 0xffffu, a >> 16u, c & 0xffffu, c >> 16u); }   // panel box (x0, y0, x1, y1), written by hb2_cmclr
+// True when pixel o of slot v is covered by the UI.
+bool pv_mk(uint v, ivec2 o) {
+	uint fl = ext.e[1000u + 2u * v];
+	if (fl == 0u) return false;
+	if ((fl & 2u) != 0u) { ivec4 b = ivec4(pv_box(v)); return o.x >= b.x && o.y >= b.y && o.x < b.z && o.y < b.w; }
+	ivec2 q = o - ivec2(int(ext.e[1001u + 2u * v]), 0);
+	if (q.x < 0 || q.y < 0 || q.x >= 1024 || q.y >= 928) return false;
+	uint i = uint((q.y >> 1) * 512 + (q.x >> 1));
+	return ((ext.e[1024u + v * 7424u + (i >> 5u)] >> (i & 31u)) & 1u) != 0u;
+}
+vec4 pv_raw(bool cur, ivec2 o) { o = clamp(o, ivec2(0), ivec2(OUT_W - 1, OUT_H - 1)); return cur ? texelFetch(curt, o, 0) : texelFetch(prevt, o, 0); }
+vec4 pv_fix(bool cur, ivec2 o) {
+	uint sc = pv_sc(), sx = cur ? sc : sc ^ 1u, so = cur ? sc ^ 1u : sc;
+	if (!pv_mk(sx, o)) return pv_raw(cur, o);
+	if ((ext.e[1000u + 2u * sx] & 2u) != 0u) {   // panel: nearest point outside the box
+		ivec4 b = ivec4(pv_box(sx));
+		int dl = o.x - b.x + 1, dr = b.z - o.x, dt = o.y - b.y + 1, db = b.w - o.y; int m = min(min(dl, dr), min(dt, db));
+		ivec2 q = m == dl ? ivec2(b.x - 1, o.y) : m == dr ? ivec2(b.z, o.y) : m == dt ? ivec2(o.x, b.y - 1) : ivec2(o.x, b.w);
+		return pv_raw(cur, q);
+	}
+	if (!pv_mk(so, o)) return pv_raw(!cur, o);
+	vec4 a = vec4(0.0); float n = 0.0; ivec2 q;   // average of the clean neighbours 8 px away
+	q = o + ivec2(PXI(8), 0);  if (!pv_mk(sx, q)) { a += pv_raw(cur, q); n += 1.0; }
+	q = o - ivec2(PXI(8), 0);  if (!pv_mk(sx, q)) { a += pv_raw(cur, q); n += 1.0; }
+	q = o + ivec2(0, PXI(8));  if (!pv_mk(sx, q)) { a += pv_raw(cur, q); n += 1.0; }
+	q = o - ivec2(0, PXI(8));  if (!pv_mk(sx, q)) { a += pv_raw(cur, q); n += 1.0; }
+	return n > 0.0 ? a / n : pv_raw(cur, o);
+}
+bool pv_any() { return (ext.e[1000] | ext.e[1002]) != 0u; }
+vec4 PVF(ivec2 o, int l) { return pv_any() ? pv_fix(false, o) : texelFetch(prevt, o, l); }
+vec4 CVF(ivec2 o, int l) { return pv_any() ? pv_fix(true, o) : texelFetch(curt, o, l); }
+#ifndef PV_NOSAMP
+bool pv_in(vec2 px) {   // either slot's UI box, with a 4 px margin
+	for (uint v = 0u; v < 2u; v++) {
+		uint fl = ext.e[1000u + 2u * v];
+		if ((fl & 2u) != 0u) { vec4 b = vec4(pv_box(v)); if (px.x > b.x - PXS(4.0) && px.y > b.y - PXS(4.0) && px.x < b.z + PXS(4.0) && px.y < b.w + PXS(4.0)) return true; }
+		if ((fl & 1u) != 0u) { float x0 = float(ext.e[1001u + 2u * v]); if (px.x > x0 - PXS(4.0) && px.x < x0 + PXS(1028.0) && px.y < PXS(932.0)) return true; }
+	}
+	return false;
+}
+vec4 pv_bil(bool cur, vec2 px) { return pv_fix(cur, ivec2(floor(px))); }   // near the UI: nearest pixel, single fetch
+vec4 PVL(vec2 uv, float l) { vec2 px = uv * vec2(OUT_W, OUT_H); return pv_in(px) ? pv_bil(false, px) : textureLod(sampler2D(prevt, samp), uv, l); }
+vec4 CVL(vec2 uv, float l) { vec2 px = uv * vec2(OUT_W, OUT_H); return pv_in(px) ? pv_bil(true, px) : textureLod(sampler2D(curt, samp), uv, l); }
+#define s4p(o) PVL(((o) + 0.5) / OS, 0.0).rgb
+#define s4q(o) CVL(((o) + 0.5) / OS, 0.0).rgb
+#define box4p(q) (0.25 * (PVL(((q) + vec2(-PXS(3.0), -PXS(3.0))) / OS, 0.0).rgb + PVL(((q) + vec2(PXS(3.0), -PXS(3.0))) / OS, 0.0).rgb + PVL(((q) + vec2(-PXS(3.0), PXS(3.0))) / OS, 0.0).rgb + PVL(((q) + vec2(PXS(3.0), PXS(3.0))) / OS, 0.0).rgb))
+#define box4q(q) (0.25 * (CVL(((q) + vec2(-PXS(3.0), -PXS(3.0))) / OS, 0.0).rgb + CVL(((q) + vec2(PXS(3.0), -PXS(3.0))) / OS, 0.0).rgb + CVL(((q) + vec2(-PXS(3.0), PXS(3.0))) / OS, 0.0).rgb + CVL(((q) + vec2(PXS(3.0), PXS(3.0))) / OS, 0.0).rgb))
+#endif
+
+float lu(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+void main() {
+	float K = ext.e[40] == 0x4C505A31u ? uintBitsToFloat(ext.e[50]) : 0.0;   // backlight strength (0 = off)
+	if (!(K > 0.0)) return;
+	int RW = max(int(ext.e[0]), 1), RH = max(int(ext.e[1]), 1); vec2 s = vec2(RW, RH) / vec2(OUT_W, OUT_H);
+	if (ext.e[6] * 200u > uint(max(RW / 4, 1) * max(RH / 4, 1))) return;   // too many invalid vectors
+	ivec2 M = ivec2(OUT_W - 1, OUT_H - 1), MT = ivec2(RW - 1, RH - 1);
+	float vs = float(OUT_W) / float(pc.EW);
+	vec2 OS = vec2(OUT_W, OUT_H);
+	for (int j = 0; j < 4; j++) {
+		ivec2 p = ivec2(gl_WorkGroupID.xy) * 16 + 2 * ivec2(gl_LocalInvocationID.xy) + ivec2(j & 1, j >> 1);
+		if (p.x > M.x || p.y > M.y) continue;
+#if (OUT_H % 16) == 0
+		float wz = textureLod(sampler2D(zst, samp), (vec2(p) + 0.5) / OS, 0.0).r;
+#else   // the 1/16 map has a partial last row (1080p)
+		float wz = textureLod(sampler2D(zst, samp), (vec2(p) + 0.5) / vec2(OQ16W * 16, OQ16H * 16), 0.0).r;
+#endif
+		if (wz <= 0.0) continue;
+		vec2 v = texelFetch(mvt, clamp(ivec2((vec2(p) + 0.5) * s), ivec2(0), MT), 0).xy * vs;
+		float w = wz * smoothstep(PXS(72.0), PXS(24.0), length(v));   // fades out with motion
+		if (w <= 0.0) continue;
+		vec3 A = PVL((vec2(p) + 0.5 + 0.5 * v) / OS, 0.0).rgb, B = CVL((vec2(p) + 0.5 - 0.5 * v) / OS, 0.0).rgb;
+		vec3 G = imageLoad(outi, p).rgb, T = 0.5 * (A + B);
+		w *= smoothstep(0.04, 0.12, lu(T) - lu(G));   // only where the generated pixel is darker than the aligned average
+		if (w > 0.0) GSTORE(outi, p, vec4(mix(G, T, w), 1.0));
+	}
+}

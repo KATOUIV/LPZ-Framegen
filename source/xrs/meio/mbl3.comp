@@ -1,0 +1,7 @@
+// (RC25 meio_leve 1) mbl3: mbl2 without the blur2 part (blur2 = 0), generated frame
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define MBL_LEAN
+#include "../final/mbl2.glsl"

@@ -1,0 +1,57 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// (Viagens 13/12) COMBO "Lossless na tela, XRS onde melhor se sai" - PASSE A, por pixel em Q = 1/4 do 4K (960x540 no 4K).
+// Saida M0 rgba16f: r = personagem (bruta), g = carro proprio (bruto: parado na tela onde a camera diz que anda),
+// b = max|N - N1| em 0..255 (inteiro), a = fantasma bruto (o Lossless nao bate com nenhum real alinhado [e o XRS bate, se BATE_G]).
+// Referencia: fg_viagem/fluxo/combo_spec.py (peso, passe A).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler smp;            // bilinear, clamp na borda
+layout(binding = 1) uniform texture2D tN;           // real N (Q, rgb 0..1)
+layout(binding = 2) uniform texture2D tN1;          // real N+1 (Q)
+layout(binding = 3) uniform texture2D tG;           // gerado do XRS (Q) - so com BATE_G
+layout(binding = 4) uniform texture2D tL;           // gerado do Lossless (Q)
+layout(binding = 5) uniform texture2D tVC;          // xy = vetor do jogo, zw = vetor so da camera (px de Q; o ponto estava no N em p + V)
+layout(binding = 6) uniform texture2D tZ;           // profundidade (maior = mais perto)
+layout(binding = 7) uniform texture2D tF;           // xy = fluxo do Lossless f0 - f1 (px de Q)
+layout(binding = 8, rgba16f) uniform writeonly image2D oM;
+const ivec2 Q = ivec2(960, 540);
+const float TOL = 0.045;
+vec3 at(texture2D t, vec2 p) { return textureLod(sampler2D(t, smp), (p + 0.5) / vec2(Q), 0.0).rgb; }
+void main() {
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy); if (any(greaterThanEqual(p, Q))) return;
+	vec4 vc = texelFetch(tVC, p, 0); vec2 V = vc.xy, C = vc.zw;
+	float Z = texelFetch(tZ, p, 0).r, Zb = texelFetch(tZ, ivec2(p.x, min(p.y + 16, Q.y - 1)), 0).r;
+	float dVC = length(V - C);
+	float pe0 = ((Z > 0.012 && dVC > 2.0) || (Z > 0.02 && Zb <= Z * 1.07)) ? 1.0 : 0.0;
+	float par0 = (length(V) < 1.5 && dVC > 2.0) ? 1.0 : 0.0;
+	vec3 n = texelFetch(tN, p, 0).rgb, n1 = texelFetch(tN1, p, 0).rgb; vec3 dd = abs(n - n1);
+	float d255 = round(max(dd.r, max(dd.g, dd.b)) * 255.0);
+	// 4 reais alinhados ao meio, min/max 3x3 (cada vizinho com o proprio vetor): N1 em -V/2, N em +V/2, N em +F/2, N1 em -F/2
+	vec3 lo[4], hi[4];
+	for (int i = 0; i < 4; i++) { lo[i] = vec3(1e9); hi[i] = vec3(-1e9); }
+	for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+		ivec2 q = clamp(p + ivec2(dx, dy), ivec2(0), Q - 1); vec2 qf = vec2(q);
+		vec2 v = texelFetch(tVC, q, 0).xy, f = texelFetch(tF, q, 0).xy;
+		vec3 w0 = at(tN1, qf - 0.5 * v), w1 = at(tN, qf + 0.5 * v), w2 = at(tN, qf + 0.5 * f), w3 = at(tN1, qf - 0.5 * f);
+		lo[0] = min(lo[0], w0); hi[0] = max(hi[0], w0); lo[1] = min(lo[1], w1); hi[1] = max(hi[1], w1);
+		lo[2] = min(lo[2], w2); hi[2] = max(hi[2], w2); lo[3] = min(lo[3], w3); hi[3] = max(hi[3], w3);
+	}
+	vec3 L = texelFetch(tL, p, 0).rgb; bool bL = false;
+	for (int i = 0; i < 4; i++) bL = bL || (all(greaterThanEqual(L, lo[i] - TOL)) && all(lessThanEqual(L, hi[i] + TOL)));
+	bool bG = true;
+#ifdef BATE_G
+	vec3 G = texelFetch(tG, p, 0).rgb; bG = false;
+	for (int i = 0; i < 4; i++) bG = bG || (all(greaterThanEqual(G, lo[i] - TOL)) && all(lessThanEqual(G, hi[i] + TOL)));
+#endif
+	bool fa = !bL && bG;
+#ifdef DF
+	// IMAGEM DUPLA: o Lossless discorda dele mesmo - media 5x5 de max|N(q + F/2) - N1(q - F/2)| > DF (vidro/cabine com fluxo errado)
+	float sd = 0.0;
+	for (int dy = -2; dy <= 2; dy++) for (int dx = -2; dx <= 2; dx++) {
+		ivec2 q = clamp(p + ivec2(dx, dy), ivec2(0), Q - 1); vec2 qf = vec2(q), f = texelFetch(tF, q, 0).xy;
+		vec3 e = abs(at(tN, qf + 0.5 * f) - at(tN1, qf - 0.5 * f)); sd += max(e.r, max(e.g, e.b));
+	}
+	fa = fa || (sd / 25.0 > DF);
+#endif
+	imageStore(oM, p, vec4(pe0, par0, d255, fa ? 1.0 : 0.0));
+}

@@ -1,0 +1,61 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// LPZ 2.x (TEST93-TAA) CAPTURA DO UPSCALER DO JOGO - lista propria (mihawk/taa_hook.h), fora das listas do XRS.
+// Um despacho por quadro capturado (push k = numero do quadro, idx = buffer de tela do jogo). Grava LINEAR (sem tiling) no
+// slot k % n (n slots nas 3 areas livres do pipe do XRS, as da bancada), so se o slot estiver livre (CTL[16 + slot] == 0;
+// a CPU zera depois de ler). Slot ocupado = a CPU nao acompanhou: CTL[15] = k + 1 e nada e gravado.
+// Slot: cabecalho (64 uint) | final 4K com HUD: CW*CW uint R10G10B10 (bits 0-9 R, 10-19 G, 20-29 B) | saida do TAA: CW*CW x 2 uint
+// (4 half RGBA) | cor de render: nw*nh x 2 uint (4 half RGBA) | profundidade: nw*nh float32 cru | vetores: nw*nh uint (2 half x, y)
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0) uniform texture2D cort;    // cor de render (entrada do upscaler)
+layout(binding = 1) uniform texture2D dpt;     // profundidade (entrada)
+layout(binding = 2) uniform texture2D mvt;     // vetores (entrada)
+layout(binding = 3) uniform texture2D taat;    // saida do TAA deste quadro
+layout(binding = 4) uniform texture2D fin0;    // buffer de tela 0 do jogo (imagem final com HUD)
+layout(binding = 5) uniform texture2D fin1;    // buffer de tela 1
+layout(std430, binding = 6) coherent buffer CTLB { uint e[]; } ctl;
+layout(std430, binding = 7) writeonly buffer S0 { uint v[]; } s0;
+layout(std430, binding = 8) writeonly buffer S1 { uint v[]; } s1;
+layout(std430, binding = 9) writeonly buffer S2 { uint v[]; } s2;
+layout(push_constant) uniform PC { uint k; uint idx; } pc;
+shared uint busy;
+void put(uint a, uint i, uint x) { if (a == 0u) s0.v[i] = x; else if (a == 1u) s1.v[i] = x; else s2.v[i] = x; }
+void main() {
+	uint t = gl_LocalInvocationIndex;
+	uint n = ctl.e[10];
+	if (ctl.e[0] != 0x545A504Cu || ctl.e[14] == 0u || n == 0u || n > 16u) return;
+	uint slot = pc.k % n;
+	if (t == 0u) busy = atomicAdd(ctl.e[16u + slot], 0u);
+	barrier();
+	if (busy != 0u) { if (t == 0u) atomicMax(ctl.e[15], pc.k + 1u); return; }
+	uint ns0 = ctl.e[11], ns1 = ctl.e[12], SW = ctl.e[9];
+	uint a = slot < ns0 ? 0u : slot < ns0 + ns1 ? 1u : 2u;
+	uint b = a == 0u ? ctl.e[13] + slot * SW : a == 1u ? (slot - ns0) * SW : (slot - ns0 - ns1) * SW;
+	int CW = int(ctl.e[1]), nw = int(ctl.e[7]), nh = int(ctl.e[8]);
+	ivec2 o0 = ivec2(int(ctl.e[3]), int(ctl.e[4])), n0 = ivec2(int(ctl.e[5]), int(ctl.e[6]));
+	ivec2 cs = textureSize(cort, 0), ds = textureSize(dpt, 0), gs = textureSize(mvt, 0), ts = textureSize(taat, 0);
+	ivec2 fs = pc.idx == 0u ? textureSize(fin0, 0) : textureSize(fin1, 0);
+	ivec2 t0 = ts == fs ? o0 : o0 * ts / max(fs, ivec2(1));
+	uint P = uint(CW * CW), Q = uint(nw * nh), OFI = 64u, OT = OFI + P, OC = OT + 2u * P, OD = OC + 2u * Q, OV = OD + Q;
+	uint gi = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x, ng = gl_NumWorkGroups.x * gl_NumWorkGroups.y;
+	ivec2 l = ivec2(gl_WorkGroupID.xy) * 16 + ivec2(int(t & 15u), int(t >> 4u));
+	if (all(lessThan(l, ivec2(CW)))) { ivec2 p = o0 + l; uint i = uint(l.y * CW + l.x);
+		vec3 f = vec3(0.0);
+		if (all(lessThan(p, fs))) f = clamp(pc.idx == 0u ? texelFetch(fin0, p, 0).rgb : texelFetch(fin1, p, 0).rgb, 0.0, 1.0);
+		uvec3 fq = uvec3(f * 1023.0 + 0.5);
+		put(a, b + OFI + i, fq.x | (fq.y << 10u) | (fq.z << 20u));
+		ivec2 pt = t0 + l; vec4 tv = all(lessThan(pt, ts)) ? texelFetch(taat, pt, 0) : vec4(0.0);
+		put(a, b + OT + 2u * i, packHalf2x16(tv.xy)); put(a, b + OT + 2u * i + 1u, packHalf2x16(tv.zw));
+		if (l.x < nw && l.y < nh) { ivec2 q = n0 + l; uint j = uint(l.y * nw + l.x);
+			vec4 c = all(lessThan(q, cs)) ? texelFetch(cort, q, 0) : vec4(0.0);
+			put(a, b + OC + 2u * j, packHalf2x16(c.xy)); put(a, b + OC + 2u * j + 1u, packHalf2x16(c.zw));
+			put(a, b + OD + j, all(lessThan(q, ds)) ? floatBitsToUint(texelFetch(dpt, q, 0).x) : 0u);
+			put(a, b + OV + j, all(lessThan(q, gs)) ? packHalf2x16(texelFetch(mvt, q, 0).xy) : 0u); } }
+	if (gi == 0u && t == 0u) { uint H[24] = uint[24](0x545A504Cu, 1u, pc.k, pc.idx, uint(o0.x), uint(o0.y), uint(CW), uint(CW), uint(n0.x), uint(n0.y), uint(nw), uint(nh),
+			uint(cs.x) | uint(cs.y) << 16u, uint(ds.x) | uint(ds.y) << 16u, uint(gs.x) | uint(gs.y) << 16u, uint(ts.x) | uint(ts.y) << 16u, uint(fs.x) | uint(fs.y) << 16u,
+			OFI * 4u, OT * 4u, OC * 4u, OD * 4u, OV * 4u, (OV + Q) * 4u, slot);
+		for (int h = 0; h < 24; h++) put(a, b + uint(h), H[h]); }
+	memoryBarrierBuffer(); barrier();
+	if (t == 0u) { uint d = atomicAdd(ctl.e[32u + slot], 1u);   // o ultimo grupo deste quadro fecha o slot
+		if (d + 1u == ng) { atomicExchange(ctl.e[32u + slot], 0u); memoryBarrierBuffer(); atomicExchange(ctl.e[16u + slot], pc.k + 1u); } }
+}

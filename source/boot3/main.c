@@ -23,14 +23,12 @@
 #include "../shared/lpz_notify.h"
 #include "../shared/tv_res.h"   /* (06/12) Output resolution: Auto (resolucao da TV pelo log do sistema) */
 #include "../shared/power_state.h"   /* (0070) repouso: nao varrer a lista de processos com o PS5 suspendendo */
-#ifdef FOUR_BUF
-#include "cave4.h"   /* versao Private: 3o e 4o buffer (quadro extra quando o jogo atrasa) */
-#else
-#include "cave.h"
+#include "cave.h"   /* (v1.4.0) 3o buffer + 4o buffer do XRS (mkcave3.py) */
 #include "../shared/vi_guard.h"   /* (0038) convivencia com o VI-Patch (do Kuri - LPZ): o VI-Patch tem prioridade */
+static int game_leaving(pid_t pid);
+#define EH_GONE game_leaving
 #include "../shared/ehcave.h"    /* (0038) a rotina do 3o buffer vive no fim do .eh_frame do jogo (do Kuri - LPZ) */
 static uint64_t g_cave_va;
-#endif
 typedef struct { uint32_t app_id; uint64_t u1; uint32_t app_type; char title_id[10]; char u2[0x3c]; } app_info_t;
 int sceKernelGetAppInfo(pid_t pid, app_info_t *info);
 /* (0042) aviso de falha com motivo: marca para o launcher nao repetir um aviso generico */
@@ -93,7 +91,16 @@ static int lpz_copyin(pid_t pid, const void *b, intptr_t a, size_t n) { return g
 static int lpz_copyout(pid_t pid, intptr_t a, void *b, size_t n) { return game_leaving(pid) ? -1 : kernel_proc_copyout(pid, a, b, n); }
 #define kernel_proc_copyin lpz_copyin
 #define kernel_proc_copyout lpz_copyout
-static int write_code(pid_t pid, intptr_t addr, const void *buf, size_t len) {
+static int write_code1(pid_t pid, intptr_t addr, const void *buf, size_t len);
+/* (warp25b) a copia do SDK escreveu ALEM do tamanho (lixo do boot3 na area do injetor) quando a escrita atravessou a
+ * divisa de 4 KB (0x936A000). Escreve em pedacos que nunca atravessam uma divisa de 4 KB. */
+static int write_code(pid_t pid, intptr_t addr, const void *src, size_t len) {
+  const uint8_t *p = src;
+  while (len) { size_t n = 0x1000 - (size_t)(addr & 0xfff); if (n > len) n = len;
+    int rc = write_code1(pid, addr, p, n); if (rc) return rc; addr += n; p += n; len -= n; }
+  return 0;
+}
+static int write_code1(pid_t pid, intptr_t addr, const void *buf, size_t len) {
   if (!kernel_proc_copyin(pid, buf, addr, len)) return 0;
   intptr_t pg = addr & ~0x3fffL; size_t n = ((addr + len + 0x3fff) & ~0x3fffL) - pg;
   int old = kernel_get_vmem_protection(pid, pg, n);
@@ -119,6 +126,17 @@ static const uint64_t POOL_STOCK = 0x185c00000ULL;
  *    proprio jogo (0x9c7b9ec) no lugar de 1.0.
  * Convivencia com o VI-Patch: das opcoes dele, so as de resolucao (1080p, 720p) mexem num byte nosso daqui (o TAA2U da
  * escala); com uma delas ligada o 1440p inteiro fica de fora (log). */
+/* (RC22) PS5 Pro, experimental: there the game scales with PSSR and the XRS reads the textures of TAA2U. One call of the game's
+ * start-up check is skipped so it keeps TAA2U, like on the base console. Idea, address and bytes: ViceTuner ("pro_taa2u", GPL-3.0).
+ * "pro=0" in config.txt = leave the Pro as before. The base console never gets here: the model name decides, and the mode call
+ * of the system is only asked when the name cannot be read. */
+static int console_pro(void) {
+  pid_t me = getpid(); uint32_t h = 0; char m[64] = "";
+  if (kernel_dynlib_handle(me, "libkernel_sys.sprx", &h) && kernel_dynlib_handle(me, "libkernel.sprx", &h)) return 0;
+  int (*nm)(char *) = (int (*)(char *))(uintptr_t)kernel_dynlib_dlsym(me, h, "sceKernelGetHwModelName");
+  if (nm && !nm(m) && m[0]) { m[sizeof m - 1] = 0; return !strncmp(m, "CFI-7", 5); }
+  int (*tr)(void) = (int (*)(void))(uintptr_t)kernel_dynlib_dlsym(me, h, "sceKernelHasTrinityMode");
+  return tr && tr() == 1; }
 static int g_saida, g_nativo;   /* 1440 ou 1080 / 1 quando aplicados */
 static int read_cfg(const char *key, int def) {
   int v = def; size_t n = strlen(key); FILE *c = fopen("/data/lpz/config.txt", "r");
@@ -213,8 +231,82 @@ static int ui_write(pid_t pid) {
   }
   return rc;
 }
+/* (14/12) CELULAR pequeno no 1080p/1440p nativo (gravacao do PS5: o modelo 3D do celular normal, o CONTEUDO da tela dele so no
+ * quarto de cima a esquerda). A tela do celular e uma raiz de UI desenhada numa textura propria, e a medida da raiz 0x1c8a3f0
+ * (UI5[6]) poe a escala 1/2 (2/3) em +0x108 de TODA raiz: a do celular encolhe dentro da textura. A raiz guarda em +0x1f0 a sua
+ * propria tela (a atualizacao 0x1c8abc0 e 0x8cad7c3 usam [raiz+0x1f0] e, se for 0, a tela padrao [0xe76f4e0]); o construtor das
+ * raizes 0x359af20 zera esse campo (0x359b0d3), entao raiz de tela = 0 e raiz com tela propria (textura) != 0.
+ * Grupo 0x20 (padrao): a medida vira  escala = [raiz+0x1f0] ? 1.0 : 1/2 (2/3). Sem espaco no lugar: o protetor de pilha da
+ * medida sai (prologo + conferencia do fim, 0x1c8a47e) e o trecho do 1.0 vai na area de erro dele (0x1c8a48e, so era alcancada
+ * pela conferencia). Grupos antigos (copias inline do GetWidth/GetHeight devirtualizado, RC3: nao mudaram nada visivel), so por
+ * mascara: 2 = 0x31b7941/795c, 4 = 0x523e7aa..0x524a312, 8 = 0x8cad7f3/80a, 16 = GetSize 0x1d2b890.
+ * ui_fone: 1 = so a escala por raiz (0x20); 0 = nada; outro valor = mascara (ex.: 0x3e = tudo). (RC5) padrao 0x30: grupo 16 (icones do
+ * mundo) + escala por raiz; o grupo 4 estraga a tela de carregamento (testado no console). O menu regrava o config.txt sem a chave. */
+static const uint8_t F_31A[7] = {0x44,0x8b,0x35,0x18,0x69,0xb9,0x09}, F_31B[6] = {0x8b,0x05,0x02,0x69,0xb9,0x09};
+static const uint8_t F_52A[7] = {0x44,0x8b,0x3d,0xaf,0xfa,0xb0,0x07}, F_52B[6] = {0x8b,0x05,0x99,0xfa,0xb0,0x07};
+static const uint8_t F_52C[7] = {0x44,0x8b,0x35,0x59,0x4b,0xb0,0x07}, F_52D[6] = {0x8b,0x05,0x43,0x4b,0xb0,0x07};
+static const uint8_t F_52E[7] = {0x44,0x8b,0x35,0xb6,0x49,0xb0,0x07}, F_52F[6] = {0x8b,0x05,0xa7,0x49,0xb0,0x07};
+static const uint8_t F_52G[7] = {0x44,0x8b,0x35,0x60,0x47,0xb0,0x07}, F_52H[6] = {0x8b,0x05,0x4a,0x47,0xb0,0x07};
+static const uint8_t F_52I[7] = {0x44,0x8b,0x35,0xf4,0x46,0xb0,0x07}, F_52J[6] = {0x8b,0x05,0xde,0x46,0xb0,0x07};
+static const uint8_t F_52K[6] = {0x8b,0x1d,0x62,0x3f,0xb0,0x07},      F_52L[6] = {0x8b,0x05,0x4c,0x3f,0xb0,0x07};
+static const uint8_t F_8CA[7] = {0x44,0x8b,0x3d,0x66,0x0a,0x0a,0x04}, F_8CB[6] = {0x8b,0x05,0x54,0x0a,0x0a,0x04};
+static const uint8_t N_R14[7] = {0x41,0xbe,0x00,0x0f,0x00,0x00,0x90}, N_R15[7] = {0x41,0xbf,0x00,0x0f,0x00,0x00,0x90};   /* mov r14d/r15d,3840 */
+static const uint8_t N_EAX[6] = {0xb8,0x70,0x08,0x00,0x00,0x90}, N_EBX[6] = {0xbb,0x00,0x0f,0x00,0x00,0x90};             /* mov eax,2160 / ebx,3840 */
+/* GetSize(int*w,int*h): mov eax,[W]; mov [rsi],eax / mov eax,[H]; mov [rdx],eax -> mov dword [rsi],3840; nop2 / mov dword [rdx],2160; nop2 */
+static const uint8_t GS_OLD[16] = {0x8b,0x05,0xca,0x29,0x02,0x0b,0x89,0x06, 0x8b,0x05,0xc6,0x29,0x02,0x0b,0x89,0x02};
+static const uint8_t GS_NEU[16] = {0xc7,0x06,0x00,0x0f,0x00,0x00,0x66,0x90, 0xc7,0x02,0x70,0x08,0x00,0x00,0x66,0x90};
+/* medida 0x1c8a3f9..0x1c8a425 (44 bytes). Antes (com o UI5[6] ja escrito: bytes 7..15 = ui_neu(6)):
+ *   mov rbx,[guarda] / vbroadcastss xmm0,[k] / vpbroadcastd xmm5,[0x9c7c770] / vpxor xmm4 / mov rax,[rbx] / mov [rbp-0x10],rax / vmovlps [rdi+0x108],xmm0
+ * Depois: vbroadcastss xmm0,[k] / cmp qword [rdi+0x1f0],0 / jne 0x1c8a48e / vpbroadcastd xmm5,[0x9c7c770] / vpxor xmm4 / vmovlps (igual) */
+static uint8_t MS_OLD[44] = {0x48,0x8b,0x1d,0xa8,0xfb,0x75,0x08, 0,0,0,0,0,0,0,0,0, 0xc4,0xe2,0x79,0x58,0x2d,0x5e,0x23,0xff,0x07,
+  0xc5,0xd9,0xef,0xe4, 0x48,0x8b,0x03, 0x48,0x89,0x45,0xf0, 0xc5,0xf8,0x13,0x87,0x08,0x01,0x00,0x00};
+static uint8_t MS_NEU[44] = {0xc4,0xe2,0x79,0x18,0x05,0,0,0,0, 0x48,0x83,0xbf,0xf0,0x01,0x00,0x00,0x00, 0x0f,0x85,0x7e,0x00,0x00,0x00,
+  0xc4,0xe2,0x79,0x58,0x2d,0x57,0x23,0xff,0x07, 0xc5,0xd9,0xef,0xe4, 0xc5,0xf8,0x13,0x87,0x08,0x01,0x00,0x00};
+/* fim 0x1c8a47e: mov rax,[rbx] / cmp rax,[rbp-0x10] / jne +7 -> nop9 (a guarda nao e mais gravada) */
+static const uint8_t MT_OLD[9] = {0x48,0x8b,0x03,0x48,0x3b,0x45,0xf0,0x75,0x07}, MT_NEU[9] = {0x66,0x0f,0x1f,0x84,0,0,0,0,0};
+/* 0x1c8a48e: call falha_da_guarda / ud2 / int3 x7 -> vbroadcastss xmm0,[1.0 0x9c7a2dc] / jmp 0x1c8a410 */
+static const uint8_t MJ_OLD[14] = {0xe8,0x6d,0xe5,0x2d,0x07,0x0f,0x0b,0xcc,0xcc,0xcc,0xcc,0xcc,0xcc,0xcc};
+static const uint8_t MJ_NEU[14] = {0xc4,0xe2,0x79,0x18,0x05,0x45,0xfe,0xfe,0x07, 0xe9,0x74,0xff,0xff,0xff};
+static const struct fix_fone { uint32_t rva; uint8_t g, len; const uint8_t *old, *neu; } FONE[20] = {
+  {0x1c8a48eu, 0x20, 14, MJ_OLD, MJ_NEU}, {0x1c8a47eu, 0x20, 9, MT_OLD, MT_NEU}, {0x1c8a3f9u, 0x20, 44, MS_OLD, MS_NEU},   /* o salto por ultimo */
+  {0x31b7941u, 2, 7, F_31A, N_R14}, {0x31b795cu, 2, 6, F_31B, N_EAX},
+  {0x523e7aau, 4, 7, F_52A, N_R15}, {0x523e7c5u, 4, 6, F_52B, N_EAX}, {0x5249700u, 4, 7, F_52C, N_R14}, {0x524971bu, 4, 6, F_52D, N_EAX},
+  {0x52498a3u, 4, 7, F_52E, N_R14}, {0x52498b7u, 4, 6, F_52F, N_EAX}, {0x5249af9u, 4, 7, F_52G, N_R14}, {0x5249b14u, 4, 6, F_52H, N_EAX},
+  {0x5249b65u, 4, 7, F_52I, N_R14}, {0x5249b80u, 4, 6, F_52J, N_EAX}, {0x524a2f8u, 4, 6, F_52K, N_EBX}, {0x524a312u, 4, 6, F_52L, N_EAX},
+  {0x8cad7f3u, 8, 7, F_8CA, N_R15}, {0x8cad80au, 8, 6, F_8CB, N_EAX},
+  {0x1d2b890u, 16, 16, GS_OLD, GS_NEU},
+};
+static void apply_fone(pid_t pid, int out) {   /* so no 1080p/1440p nativo, depois do UI5 aplicado (g_ui_out ja = out) */
+  int v = read_cfg("ui_fone", 0x30), mask = v == 1 ? 0x20 : v & 0x3e, i, n = 0, rc = 0; uint8_t cur[44];
+  if (!mask) { fprintf(g_log, "celular: ui_fone=0, como vem\n"); return; }
+  { uint32_t k = out == 1080 ? 0x9aaa210u : 0x9c7b9ecu; int32_t rel = (int32_t)(k - 0x1c8a402u);   /* 1/2 ou 2/3 do proprio jogo */
+    memcpy(MS_OLD + 7, ui_neu(6), 9); memcpy(MS_NEU + 5, &rel, 4); }
+  for (i = 0; i < 20; i++) {   /* confere tudo antes de escrever qualquer coisa */
+    if (!(FONE[i].g & mask)) continue;
+    if (kernel_proc_copyout(pid, BASE + FONE[i].rva, cur, FONE[i].len) || memcmp(cur, FONE[i].old, FONE[i].len)) {
+      fprintf(g_log, "celular: bytes diferentes em %#x: nada aplicado\n", FONE[i].rva); return; }
+  }
+  for (i = 0; i < 20 && !rc; i++) {
+    if (!(FONE[i].g & mask)) continue;
+    if (write_code(pid, BASE + FONE[i].rva, FONE[i].neu, FONE[i].len) || kernel_proc_copyout(pid, BASE + FONE[i].rva, cur, FONE[i].len) ||
+        memcmp(cur, FONE[i].neu, FONE[i].len)) rc = -1 - i;
+    else n++;
+  }
+  if (rc) {   /* desfaz tudo o que foi tentado (o que falhou incluido), do ultimo para o primeiro */
+    for (int q = i - 1; q >= 0; q--) if (FONE[q].g & mask) write_code(pid, BASE + FONE[q].rva, FONE[q].old, FONE[q].len);
+    fprintf(g_log, "celular: escrita falhou (rc=%d), desfeita\n", rc); return; }
+  if (mask & 0x20) fprintf(g_log, "celular: escala 1.0 nas raizes com tela propria (textura do celular), %s nas de tela; %d pontos (grupos %#x, %dp)\n",
+                          out == 1080 ? "1/2" : "2/3", n, mask, out);
+  else fprintf(g_log, "celular: %d copias inline do tamanho da tela -> 3840x2160 (grupos %#x, %dp)\n", n, mask, out);
+}
 /* (1080p) out = 1440 ou 1080. O 1080p e sempre nativo (tabela de modos + HUD): sem ela a cena seguiria o tamanho do 4K
  * (2304x1296), maior que a saida, e a frame gen recusaria. Retorna out = aplicado, 0 = ficou 4K */
+/* (RC9) XRS (modo=baixalat, same rule as the menu) runs only with a 4K output: the PS5 scales it down for a 1080p/1440p TV */
+static int xrs_cfg(void) {
+  int x = 0; FILE *c = fopen("/data/lpz/config.txt", "r");
+  if (c) { char l[128]; while (fgets(l, sizeof l, c)) if (!strncmp(l, "modo=", 5)) x = !strncmp(l + 5, "baixalat", 8); fclose(c); }
+  return x;
+}
 static int apply_saida(pid_t pid, int out) {   /* congelado, antes da swapchain existir */
   static const uint32_t OUT_RVA[3] = {0x3f73db4u, 0x3f73dc9u, 0x3f73dd7u};   /* mov eax,[rbx+0xe10] / mov eax,[rbx+0xe14] / mov ecx,[rbx+0xe14] */
   static const uint8_t OUT_ORIG[3][6] = {{0x8b, 0x83, 0x10, 0x0e, 0, 0}, {0x8b, 0x83, 0x14, 0x0e, 0, 0}, {0x8b, 0x8b, 0x14, 0x0e, 0, 0}};
@@ -273,7 +365,8 @@ static int apply_saida(pid_t pid, int out) {   /* congelado, antes da swapchain 
     if (nat && ui) {   /* os viewports apontam para a constante: so depois de ela dizer 2560x1440 */
       int r2 = ui_write(pid);
       if (r2) fprintf(g_log, "%dp nativo: escrita viewports/HUD falhou (rc=%d), desfeita\n", out, r2);
-      else fprintf(g_log, "%dp nativo: 12 viewports de tela -> %ux%u, HUD/menus em 3840x2160 na escala %s\n", out, w, h, out == 1080 ? "1/2" : "2/3");
+      else { fprintf(g_log, "%dp nativo: 12 viewports de tela -> %ux%u, HUD/menus em 3840x2160 na escala %s\n", out, w, h, out == 1080 ? "1/2" : "2/3");
+             apply_fone(pid, out); }
     } else if (nat) fprintf(g_log, "%dp nativo: viewports/HUD como vem (ui_1440=0 ou bytes diferentes)\n", out);
   }
   if (cb) {   /* mov ecx,[rax+0x608] / mov edx,[rax+0x60c] -> mov ecx,w / mov edx,h; os 2 cmovne de "tamanho forcado" -> nop */
@@ -285,6 +378,52 @@ static int apply_saida(pid_t pid, int out) {   /* congelado, antes da swapchain 
   fprintf(g_log, "saida %dp: swapchain %ux%u, callback %s, %s\n", out, w, h, cb ? "do tamanho da saida" : "como vem", g_nativo ? "nativo" : "tela 4K");
   return out;
 }
+#ifdef LPZ_LATENCY_TEST
+#include "fov.h"
+/* (warp22) CAMPO DE VISAO ABERTO (mkfov.py): rotina na zona livre + 4 ganchos na camera. So escreve se a zona estiver
+ * vazia e os 4 pontos com os bytes originais (tudo ou nada). k em FOV_K comeca 0 = desligado; o injetor escreve ao vivo. */
+static void apply_fov(pid_t pid) {   /* (v1.4.0) no fim do .eh_frame (EH_FOV_OFF), fora das cavernas do VI-Patch */
+  uint64_t at = g_cave_va - EH_CAVE3_OFF + EH_FOV_OFF;
+  _Static_assert(sizeof FOV_CODE <= EH_FOV_MAX, "rotina do FOV grande demais");
+  for (int i = 0; i < 4; i++) { uint8_t h[8]; kernel_proc_copyout(pid, FOV_HOOKS[i].site, h, FOV_HOOKS[i].n);
+    if (memcmp(h, FOV_HOOKS[i].orig, FOV_HOOKS[i].n)) { fprintf(g_log, "fov: ponto %d diferente (outro patch?): nada aplicado\n", i); return; } }
+  static uint8_t code[sizeof FOV_CODE]; memcpy(code, FOV_CODE, sizeof code);
+  for (size_t r = 0; r < sizeof FOV_REL / sizeof FOV_REL[0]; r++) { int32_t v; memcpy(&v, code + FOV_REL[r], 4); v += (int32_t)(int64_t)(FOV_ORG - at); memcpy(code + FOV_REL[r], &v, 4); }
+  int rc = eh_write(pid, at, code, sizeof code);   /* k e a mascara (dentro da rotina) comecam 0 = desligado */
+  uint8_t pt[4][8];
+  for (int i = 0; i < 4; i++) { int32_t rel = (int32_t)(at + FOV_HOOKS[i].entry - (FOV_HOOKS[i].site + 5)); pt[i][0] = 0xe9; memcpy(pt[i] + 1, &rel, 4);
+    if (FOV_HOOKS[i].n == 8) { pt[i][5] = 0x0f; pt[i][6] = 0x1f; pt[i][7] = 0x00; } else { pt[i][5] = 0x66; pt[i][6] = 0x90; } }
+  for (int i = 0; i < 4 && !rc; i++) rc = write_code(pid, FOV_HOOKS[i].site, pt[i], FOV_HOOKS[i].n);
+  int ok = 1; for (int i = 0; i < 4; i++) { uint8_t h[8]; kernel_proc_copyout(pid, FOV_HOOKS[i].site, h, FOV_HOOKS[i].n); ok &= !memcmp(h, pt[i], FOV_HOOKS[i].n); }
+  fprintf(g_log, "fov: rotina em %#llx + 4 ganchos rc=%d confere=%d\n", (unsigned long long)at, rc, ok);
+}
+#ifdef LPZ_CAM   /* (v1.4.0) camera adiantada: so na bancada (no tune aprovado so mede; usava a caverna do VI-Patch) */
+#include "cam.h"
+/* (warp25) CAMERA ADIANTADA (mkcam.py / cam.c): rotina na zona livre + a chamada que guarda o quadro da camera passa por
+ * ela. So escreve se a zona e o estado estiverem zerados e o ponto com os bytes originais. Parametros: o injetor (tune.txt). */
+static void apply_cam(pid_t pid) {
+  static uint8_t ab[0x1600];
+  { int n = 0, i0 = -1; if (!kernel_proc_copyout(pid, 0x936A600ULL, ab, sizeof ab)) for (int i = 0; i < (int)sizeof ab; i++) if (ab[i] && ab[i] != 0xcc) { n++; if (i0 < 0) i0 = i; }
+    fprintf(g_log, "cam: area do injetor antes: %d bytes ocupados (1o em %d)\n", n, i0); }
+  static uint8_t cur[sizeof CAM_CODE]; static uint8_t st[CAM_STATE_LEN]; uint8_t h[5]; int used = 0;
+  if (kernel_proc_copyout(pid, CAM_ADDR, cur, sizeof cur) || kernel_proc_copyout(pid, CAM_STATE, st, sizeof st)) { fprintf(g_log, "cam: leitura falhou\n"); return; }
+  for (size_t i = 0; i < sizeof cur; i++) used |= cur[i] ? 1 : 0;
+  for (size_t i = 0; i < sizeof st; i++) used |= st[i] ? 2 : 0;
+  if (used) { fprintf(g_log, "cam: zona ou estado em uso (%d): nada aplicado\n", used); return; }
+  kernel_proc_copyout(pid, CAM_SITE, h, 5);
+  if (memcmp(h, CAM_ORIG, 5)) { fprintf(g_log, "cam: ponto diferente: nada aplicado\n"); return; }
+  int rc = kernel_proc_copyin(pid, CAM_RO, CAM_RO_ADDR, sizeof CAM_RO);   /* constantes na area de DADOS (codigo do jogo: so execucao) */
+  { static uint8_t chk[sizeof CAM_RO]; kernel_proc_copyout(pid, CAM_RO_ADDR, chk, sizeof chk); if (memcmp(chk, CAM_RO, sizeof chk)) { fprintf(g_log, "cam: constantes nao conferem: nada aplicado\n"); return; } }
+  if (!rc) rc = write_code(pid, CAM_ADDR, CAM_CODE, sizeof CAM_CODE);
+  if (!rc) rc = write_code(pid, CAM_SITE, CAM_PATCH, 5);
+  kernel_proc_copyout(pid, CAM_SITE, h, 5);
+  fprintf(g_log, "cam: rotina (%d bytes) + gancho rc=%d confere=%d\n", (int)sizeof CAM_CODE, rc, !memcmp(h, CAM_PATCH, 5));
+  /* (warp25l) gancho na entrada da 0xa77140 (warp25i, contagem) tirado: a fonte do cabelo era a matriz global */
+  { int n = 0, i0 = -1; if (!kernel_proc_copyout(pid, 0x936A600ULL, ab, sizeof ab)) for (int i = 0; i < (int)sizeof ab; i++) if (ab[i] && ab[i] != 0xcc) { n++; if (i0 < 0) i0 = i; }
+    fprintf(g_log, "cam: area do injetor depois: %d bytes ocupados (1o em %d)\n", n, i0); }
+}
+#endif
+#endif
 /* com o processo congelado: 1 = aplicado, 0 = ainda nao carregado (tentar de novo), <0 = desistir */
 static int try_patch(pid_t pid) {
   uint8_t cur[10]; uint64_t created = 0;
@@ -308,9 +447,10 @@ static int try_patch(pid_t pid) {
       { char m[160]; snprintf(m, sizeof m, "LPZ: 60 FPS off - turn off the VI-Patch option \"%s\" to use LPZ", vc); notify_fail(m); } return -9; } }
   { static int eh_fails;   /* (0040) o boot3 pega o jogo no 1o milissegundo: o modulo pode ainda nao estar todo na lista */
     uint64_t ehb = eh_cave_base(pid, eh_fails ? NULL : g_log);   /* (0038) fora das cavernas de .text/bss do VI-Patch */
-    if ((!ehb || eh_make_exec(pid, ehb, NULL)) && ++eh_fails < 1500) return 0;   /* (0040) tenta de novo */
+    if ((!ehb || eh_make_exec(pid, ehb, 1, NULL)) && ++eh_fails < 1500) return 0;   /* (0040) tenta de novo */
     if (eh_fails) fprintf(g_log, "eh-cave: %d tentativa(s) ate a area ficar pronta\n", eh_fails);
-    if (!ehb || eh_make_exec(pid, ehb, g_log)) { fprintf(g_log, "area de codigo no .eh_frame indisponivel: nada aplicado\n");
+    if (!ehb || eh_make_exec(pid, ehb, 1, g_log)) { if (game_leaving(pid)) return 0;   /* (RC25) closing: no warning, the caller waits for the next one */
+      fprintf(g_log, "area de codigo no .eh_frame indisponivel: nada aplicado\n");
       notify_fail("LPZ: 60 FPS couldn't start. Restart the game to try again"); return -9; }
     g_cave_va = ehb + EH_CAVE3_OFF; }
   _Static_assert(sizeof CAVE_CODE <= EH_CAVE3_MAX, "rotina do 3o buffer grande demais");
@@ -349,10 +489,21 @@ static int try_patch(pid_t pid) {
   { int so = read_cfg("saida", 0);   /* (06/12) -1 = Auto: a resolucao que o PS5 manda para a TV. (0068) sem a chave = 4K */
     if (ok && so == -1) { int src = 0, tv = tv_res_detect(&src); so = tv_res_to_saida(tv);
       fprintf(g_log, "saida Auto: TV em %dp (%s) -> %s\n", tv, src == 1 ? "log do sistema" : src == 2 ? "guardado" : "nao achado", so ? (so == 1440 ? "1440p" : "1080p") : "4K"); }
+#ifdef LPZ_XRS1080   /* (RC25) test build only: config xrs_1080=1 lets XRS run at the native 1080p SDR output (cost measurement) */
+    if (so == 1080 && xrs_cfg() && read_cfg("xrs_1080", 0) == 1) fprintf(g_log, "xrs_1080=1: XRS com saida 1080p nativa (medicao; so SDR)\n"); else
+#endif
+    if ((so == 1440 || so == 1080) && xrs_cfg()) { fprintf(g_log, "XRS: saida so em 4K (saida=%d no config ignorada)\n", so); so = 0; }   /* (RC9) */
     if (ok && (so == 1440 || so == 1080)) g_saida = apply_saida(pid, so); }   /* (1440p) no mesmo congelamento: antes do ApplySettings */
+#ifdef LPZ_LATENCY_TEST   /* (v1.4.0) XRS: campo de visao e camera do jogo (zonas livres, tudo ou nada) */
+  if (ok) { apply_fov(pid);
+#ifdef LPZ_CAM
+    apply_cam(pid);
+#endif
+  }
+#endif
   return ok ? 1 : -6;
 }
-/* Correcoes do jogo trazidas do FPS Unlocker (leomars32012-cyber) (PPSA38500 01.002.001), so as correcoes:
+/* Correcoes do jogo trazidas do FPS Unlocker (PPSA38500 01.002.001), so as correcoes:
  *  close_fix   - CE-108255-1 ao fechar o jogo: pula a checagem sincrona SAVEDATAA00/SPACECHECK00.dat
  *  weather_fix - devolve a variacao de clima
  * Cada trecho so e escrito se estiver com os bytes originais; se ja estiver corrigido (pelo desbloqueador),
@@ -371,7 +522,7 @@ static const struct fix_site WEATHER_FIX[] = {
   {0x14e7421u, 9, {0x48,0x8b,0x74,0xd6,0x08,0x48,0x8d,0x3c,0xbf}, {0x6b,0xc0,0x43,0x66,0x0f,0x1f,0x44,0x00,0x00}},
 };
 #ifdef LPZ_SKIP_INTRO
-/* (0028, so na build de teste: -DLPZ_SKIP_INTRO) pula o video do logo da Rockstar na abertura. "Skip intro logos" do
+/* (0028, so na build de teste: -DLPZ_SKIP_INTRO) pula o video do logo na abertura. "Skip intro logos" do
  * VI-Patch (ZiZc3, github.com/ZiZc3/VI-Patch), mesmos bytes. Originais conferidos no eboot 01.002.001: 9 bytes livres
  * (int3) e o jmp que a rotina passa a usar; se outro patch ja aplicou, fica como esta. */
 static const struct fix_site INTRO_FIX[] = {
@@ -387,7 +538,7 @@ static const struct fix_site MB_FIX[] = {
   {0x4067792u, 6, {0x8a,0x80,0x28,0x05,0x00,0x00}, {0x30,0xc0,0x90,0x90,0x90,0x90}},   /* motion blur: mov al,[rax+0x528] -> xor al,al */
   {0x64bbf36u, 6, {0x8a,0x80,0x28,0x05,0x00,0x00}, {0x30,0xc0,0x90,0x90,0x90,0x90}},   /* motion blur (2o) */
 };
-/* vignette (bordas escurecidas ao dirigir/mirar): os 2 pontos achados pelo FPS Unlocker (leomars32012-cyber). Em HDR o escurecido fica
+/* vignette (bordas escurecidas ao dirigir/mirar): os 2 pontos achados pelo FPS Unlocker. Em HDR o escurecido fica
  * bem mais evidente. "no_vignette=0" no config do LPZ deixa como o jogo vem. */
 static const struct fix_site VIG_FIX[] = {
   {0x00a722afu, 6, {0x0f,0x85,0xa3,0x00,0x00,0x00}, {0xe9,0xa4,0x00,0x00,0x00,0x90}},
@@ -403,11 +554,30 @@ static const struct fix_site GFX_FIX[] = {
  * mov [rdi+0x94],eax; ret. A frame gen foi feita para 60% (2304x1296 numa saida 4K). */
 static struct fix_site g_res_fix = {0x62eadc0u, 18,
   {0xc4,0xe2,0x79,0x18,0x05,0x23,0x0c,0x99,0x03,0xc5,0xf8,0x13,0x87,0x90,0x00,0x00,0x00,0xc3}, {0}};
-static int read_res_pct(void) {   /* "res_pct=" no config do LPZ (menu: Render resolution); padrao 60 */
-  int v = 60; FILE *c = fopen("/data/lpz/config.txt", "r");
-  if (c) { char l[128]; while (fgets(l, sizeof l, c)) if (!strncmp(l, "res_pct=", 8)) v = atoi(l + 8); fclose(c); }
-  return v >= 50 && v <= 60 ? v : 60;   /* (v1.2.1) acima de 60% o jogo crasha na abertura: valor antigo (65/67%) vira 60 */
+/* "res_pct=" no config do LPZ (menu: Render resolution). (RC23) a mesma regra do settings_load (menu_logic.h): sem config, ou config de
+ * antes da 2.0 (sem cfg_rc18=1, que a migracao leva para o Recommended), = 55; na 2.0 vale a escolha; fora de 50..67 = 55. */
+static int read_res_pct(void) {
+  static const int RV[4] = {50, 55, 60, 67}; int v = read_cfg("res_pct", 55), b = 0;
+  if (!read_cfg("cfg_rc18", 0) || v < 50 || v > 67) return 55;
+  if (v > 60 && v < 67) v = 60;   /* acima de 60 so o 67 ("Heavy") */
+  for (int i = 1; i < 4; i++) if (abs(RV[i] - v) < abs(RV[b] - v)) b = i;
+  return RV[b];
 }
+#ifdef LPZ_RES_TEST
+/* (2.0, teste) RESOLUCAO VIVA: o TAA2U::Update() original le a escala de uma constante (0x9c7b9ec = 0.6667) a CADA
+ * atualizacao. Em vez de escala fixa, so o endereco da leitura muda: passa a ler um float no registro do LPZ
+ * (CAVE_STATE + 0x40, dentro dos 0x80 bytes conferidos livres), que o injetor troca com o jogo rodando. */
+#define RES_LIVE_ADDR (CAVE_STATE + 0x40)
+static int read_res_dyn(void) {
+  int v = 1; FILE *c = fopen("/data/lpz/config.txt", "r");
+  if (c) { char l[128]; while (fgets(l, sizeof l, c)) if (!strncmp(l, "res_dyn=", 8)) v = atoi(l + 8); fclose(c); }
+  return v == 1;
+}
+static void build_res_live(void) {
+  int32_t rel = (int32_t)((RES_LIVE_ADDR - BASE) - (0x62eadc0ull + 9));
+  memcpy(g_res_fix.patch, g_res_fix.orig, 18); memcpy(g_res_fix.patch + 5, &rel, 4);
+}
+#endif
 static int read_native_gfx(void) {   /* (30/11) padrao: graficos como o jogo vem (muita gente ja usa outros patches).
    * "gfx_leve=1" no config do LPZ liga sombras e volumetricos mais leves. (A chave antiga graficos_nativos e ignorada.) */
   int v = 1; FILE *c = fopen("/data/lpz/config.txt", "r");   /* padrao: ligado (folga de GPU para a frame gen); o menu desliga */
@@ -436,6 +606,8 @@ static void apply_fix_group(pid_t pid, const struct fix_site *s, int n, const ch
   }
   fprintf(g_log, "%s: aplicada rc=%d\n", name, rc);
 }
+#include "../shared/gfx_extra.h"   /* (RC7) no_dark_edges, gfx_refl, gfx_bvh, gfx_softshadow (keys, default 0) */
+static const struct fix_site PRO_FIX[] = {{0x2afc2c9u, 3, {0xff,0x50,0x10}, {0x90,0x90,0x90}}};   /* (RC22) console_pro */
 static void notify_fail(const char *msg) { FILE *w = fopen("/data/lpz/boot3_avisou", "w"); if (w) fclose(w); notify(msg); }
 int main(void) {
   mkdir("/data/lpz", 0777);
@@ -443,6 +615,8 @@ int main(void) {
   setvbuf(g_log, NULL, _IONBF, 0);
   fprintf(g_log, "----- boot3 (correcoes na abertura do jogo) -----\n");
   fprintf(g_log, "lpz framegen boot3: esperando o jogo abrir\n");
+  int pro = console_pro();   /* (RC22) */
+  if (pro) { pro = read_cfg("pro", 1) != 0; fprintf(g_log, "console: PS5 Pro (pro=%d)\n", pro); }
   /* (0058) disparado pelo launcher (marca boot3_quieto) com o jogo ja abrindo (reabriu rapido): tenta pegar assim mesmo; a
    * conferencia do heap ("tarde demais") impede mexer num jogo ja carregado */
   if (find_game() > 0 && access("/data/lpz/boot3_quieto", F_OK)) { fprintf(g_log, "o jogo ja esta aberto: feche e rode de novo\n"); fclose(g_log); notify("LPZ: close the game first, then load LPZ"); return 1; }
@@ -460,9 +634,12 @@ int main(void) {
    * por segundo, inclusive durante o repouso. Agora: com o PS5 suspendendo/suspenso nao varre (250 ms de pausa), e depois de
    * 30 s sem o jogo varre a cada 2 ms (abertura do jogo leva segundos ate o heap; 2 ms ainda pega com folga) */
   lpz_power_open(g_log);
+  static unsigned g_parar_n;   /* (51) confere a chave a cada 64 voltas (~100 ms): o teste por relogio errava e o launcher desistia */
   while (ms_now() - start < 600000) {
     if (!lpz_power_ok()) { usleep(250000); continue; }
-    pid = find_game(); if (pid > 0) break; usleep(ms_now() - start < 30000 ? 1000 : 2000); }
+    pid = find_game(); if (pid > 0) break; usleep(ms_now() - start < 30000 ? 1000 : 2000);
+    /* (49) o launcher achou uma build nova no disco e vai se relancar: este boot3 (da build velha) sai antes do jogo abrir */
+    if ((++g_parar_n & 63) == 0 && !access("/data/lpz/boot3_parar", F_OK)) { remove("/data/lpz/boot3_parar"); fprintf(g_log, "boot3: build nova, saindo para o launcher novo\n"); fclose(g_log); return 0; } }
 #endif
   if (pid <= 0) { fprintf(g_log, "o jogo nao abriu em 10 min (o launcher dispara de novo)\n"); fclose(g_log); return 1; }   /* (0003) sem aviso: nao e erro */
   fprintf(g_log, "pid=%d achado em %ld ms\n", pid, ms_now() - start);
@@ -477,6 +654,7 @@ int main(void) {
   }
   fprintf(g_log, "resultado=%d tentativas=%d\n", r, tries);
   if (r != 0 && !game_leaving(pid)) { int frozen = !kill(pid, SIGSTOP);         /* correcoes do jogo (do desbloqueador) */
+    if (pro && r == 1) apply_fix_group(pid, PRO_FIX, 1, "PS5 Pro: TAA2U no lugar do PSSR");   /* (RC22) */
     apply_fix_group(pid, CLOSE_FIX, 1, "close_fix (fechar o jogo)");
 #ifdef LPZ_SKIP_INTRO
     apply_fix_group(pid, INTRO_FIX, 2, "pular a intro (build de teste)");
@@ -490,6 +668,7 @@ int main(void) {
     else fprintf(g_log, "vignette: como o jogo vem (no_vignette=0)\n");
     if (read_native_gfx()) fprintf(g_log, "graficos: como o jogo vem (gfx_leve=1 no config liga sombras e volumetricos leves)\n");
     else apply_fix_group(pid, GFX_FIX, 3, "graficos (sombras, volumetricos)");
+    gfx_extra_apply(pid);   /* (RC7) */
     int pct = read_res_pct();
     if (g_saida == 1080) {   /* (1080p, sempre nativo e so em SDR) % de 1920x1080: o mesmo tamanho de render do 4K seria Render
                               * resolution x 2 (60% = 2304x1296 > 1080p), entao fica 100% (1920x1080) salvo res_1080 */
@@ -517,8 +696,14 @@ int main(void) {
      * ve os bytes diferentes e nao escreve (fica no log). */
     if (vi_on("1080p")) fprintf(g_log, "resolucao interna: %d%% (VI-Patch com 1080p ligado: o LPZ tem prioridade)\n", pct);
     else fprintf(g_log, "resolucao interna: %d%%\n", pct);
-    build_res_fix(pct);
-    apply_fix_group(pid, &g_res_fix, 1, "resolucao interna (TAA2U)");
+    /* (10/12, teste "nativa 67%") com /data/lpz/nativa_on o TAA2U fica como o jogo vem (2/3, a de fabrica): so para ver se o jogo
+     * abre com a memoria do LPZ. A frame gen recusa sozinha (texturas fora do previsto). Sem o arquivo, nada muda. */
+#ifdef LPZ_TEST_CODE   /* (RC21d) arquivo de teste: so na build de teste */
+    if (!access("/data/lpz/nativa_on", F_OK)) fprintf(g_log, "TESTE NATIVA: resolucao interna como o jogo vem (67%%), TAA2U sem patch\n");
+    else
+#endif
+    { build_res_fix(pct);
+    apply_fix_group(pid, &g_res_fix, 1, "resolucao interna (TAA2U)"); }
     }
     if (frozen) kill(pid, SIGCONT); }
   fclose(g_log);

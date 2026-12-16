@@ -1,0 +1,30 @@
+// XRS Sync - minimap, coarse search. 17x17 workgroups, one candidate translation each (+-32 px, step 4);
+// the 288 sample points are split over the 64 threads. Writes the 289 matching errors for vg_sync_mmap.
+// In: prev/cur frames, UI. Out: error buffer (289 floats).
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(binding = 0) uniform sampler samp;
+layout(binding = 1) uniform texture2D prevt;   // previous frame (N)
+layout(binding = 2) uniform texture2D curt;   // current frame (N+1)
+layout(std430, binding = 3) buffer ERRB { float er[]; } eb;   // 289 errors
+layout(std430, binding = 4) readonly buffer UIB { uint w[]; } ui;
+const vec2 OS = vec2(OUT_W, OUT_H);
+// Minimap rectangle on the 4K frame.
+const vec2 R0 = vec2(OPX(84), OPX(1772)), R1 = vec2(OPX(648), OPX(2078));
+shared float sp[64];
+float L(texture2D t, vec2 p) { return dot(textureLod(sampler2D(t, samp), (p + 0.5) / OS, 0.0).rgb, vec3(0.299, 0.587, 0.114)); }
+vec2 pt(int i) { return R0 + (vec2(float(i % 48), float(i / 48)) + 0.5) * (R1 - R0) / vec2(48.0, 24.0); }
+void main() {
+	if (pc.EW == 0x7fffffff || gl_WorkGroupID.x >= 17u || gl_WorkGroupID.y >= 17u) return;
+	if (ui.w[408] == 0u || ui.w[407] != 4u) return;
+	uint li = gl_LocalInvocationID.x + 8u * gl_LocalInvocationID.y;
+	vec2 t = vec2(float(int(gl_WorkGroupID.x) - 8), float(int(gl_WorkGroupID.y) - 8)) * PXS(4.0);
+	float e = 0.0;
+	for (uint i = li; i < 288u; i += 64u) { vec2 p = pt(int(i) * 4); e += abs(L(curt, p + t) - L(prevt, p)); }
+	sp[li] = e; barrier();
+	for (uint s = 32u; s > 0u; s >>= 1) { if (li < s) sp[li] += sp[li + s]; barrier(); }
+	if (li == 0u) eb.er[gl_WorkGroupID.y * 17u + gl_WorkGroupID.x] = sp[0];
+}

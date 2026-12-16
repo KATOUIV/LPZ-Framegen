@@ -1,0 +1,28 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "lt_common.glsl"
+// XRS Lite: HUD map 240x135 (16 px blocks of the 4K frame) for lt_comp.
+//  r = the game HUD layer is in the block (vg_sync_hudm r) and it is not HUD that moves with the world (hudm g: the
+//      world-icon pass interpolates those) -> lt_comp copies N+1 on the HUD pixels of the block (alpha > 0.03);
+//  g = the block touches the LPZ overlay card/menu box (EXT[1012..1015] + 8 px, when EXT[1000 + 2v] bit 1), the
+//      compact menu or the game minimap (EXT[27]) -> lt_comp checks the exact rectangle and keeps N+1 there.
+//  The counter itself is drawn on top again by the overlay passes at the end of the mid list (no second copy).
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D hmt;   // vg_sync_hudm (rgba8 240x135)
+layout(std430, binding = 1) readonly buffer EXTB { uint e[]; } ext;
+layout(std430, binding = 2) readonly buffer UIB { uint w[]; } ui;
+layout(binding = 3, rgba8) uniform writeonly image2D hmo;
+bool hit(ivec4 b, ivec2 o) { return o.x + 16 > b.x && o.y + 16 > b.y && o.x < b.z && o.y < b.w; }   // block [o, o+16) touches [b.xy, b.zw)
+void main() {
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy); if (p.x >= 240 || p.y >= 135) return;
+	LT_GATE(ui);
+	vec4 h = texelFetch(hmt, p, 0); ivec2 o = p * 16;
+	float r = (h.r > 0.5 && h.g < 0.5) ? 1.0 : 0.0, g = 0.0;
+	for (uint v = 0u; v < 2u; v++) { uint b1 = ext.e[1013u + 2u * v]; if (b1 == 0u || (ext.e[1000u + 2u * v] & 2u) == 0u) continue; uint b0 = ext.e[1012u + 2u * v];
+		if (hit(ivec4(int(b0 & 0xffffu) - 8, int(b0 >> 16u) - 8, int(b1 & 0xffffu) + 8, int(b1 >> 16u) + 8), o)) g = 1.0; }
+	if (ui.w[0] != 0u && ui.w[2] != 0u && hit(ivec4(2570, 340, 2570 + 1200, 340 + 1464), o)) g = 1.0;   // compact menu (as vg_sync_gmont)
+	if (ext.e[27] == 0x4D4D4150u && hit(ivec4(84, 1772, 648, 2078), o)) g = 1.0;                       // minimap found by vg_sync_mmap
+	imageStore(hmo, p, vec4(r, g, 0.0, 1.0));
+}

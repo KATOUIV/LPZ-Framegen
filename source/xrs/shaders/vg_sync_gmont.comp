@@ -1,0 +1,425 @@
+// XRS Sync - compose (4K, one invocation per pixel). Builds the interpolated frame between the
+// previous real frame (N) and the current one (N+1). Reads the per-block decisions of vg_sync_gdec
+// and vg_sync_dec/decb and only does colour reads: N+1 pulled back half a vector, N pushed forward
+// half a vector, plus the shadow/light corrections and HUD, minimap, map and overlay handling.
+// In: prev/cur frames, motion vectors, depth, game HUD, EXT, UI, HUD proximity map, decision maps,
+// half-res depth of N, rigid-object buffer. Out: rgba8 4K generated frame.
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+// Accessors for the vg_sync_gdec buffers and the smooth-vector tolerance (overridable at build time).
+#ifndef LDA
+#define LDA(i) da.v[i]
+#define LDB(i) db.v[i]
+#endif
+#ifndef MLT
+#define MLT 1.5
+#endif
+layout(binding = 0) uniform sampler samp;
+layout(binding = 1) uniform texture2D prevt;   // previous frame (N)
+layout(binding = 2) uniform texture2D curt;   // current frame (N+1)
+layout(binding = 3) uniform texture2D mvt;   // motion vectors of N+1
+layout(binding = 4) uniform texture2D dpt;   // depth of N+1 (reversed Z)
+layout(binding = 5) uniform texture2D uit;   // game HUD layer
+layout(std430, binding = 6) readonly buffer EXTB { uint e[]; } ext;
+bool lpz_cnt(ivec2 o) {   // LPZ overlay card box (EXT[1012..1015]), with an 8 px margin: these pixels keep the real frame
+	for (uint v = 0u; v < 2u; v++) { uint b1 = ext.e[1013u + 2u * v]; if (b1 == 0u || (ext.e[1000u + 2u * v] & 2u) == 0u) continue; uint b0 = ext.e[1012u + 2u * v];
+		if (o.x >= int(b0 & 0xffffu) - 8 && o.y >= int(b0 >> 16u) - 8 && o.x < int(b1 & 0xffffu) + 8 && o.y < int(b1 >> 16u) + 8) return true; }
+	return false; }
+layout(std430, binding = 7) readonly buffer UIB { uint w[]; } ui;
+layout(binding = 9) uniform texture2D hdt;   // vg_sync_hudd
+layout(std430, binding = 12) readonly buffer RGB { uint r[]; } rg;   // rigid objects: [7] count, [8] enabled, [16..31] per-frame still flags, then boxes
+layout(binding = 8, rgba8) uniform writeonly image2D outi;
+// vg_sync_decb (960x540) and the half-resolution depth of N.
+layout(binding = 10) uniform texture2D dct;
+layout(binding = 11) uniform texture2D pdht;
+layout(std430, binding = 13) readonly buffer DAB { uvec4 v[]; } da;   // vg_sync_gdec, 960x540
+layout(std430, binding = 14) readonly buffer DBB { uvec2 v[]; } db;
+layout(binding = 15) uniform texture2D dmt;   // rgba16f, m.xy
+// Clean frame reads. The LPZ overlay (counter or menu) is drawn into the real frames before they are
+// shown, so both N and N+1 arrive here with it. EXT keeps two slots (EXT[1010] = slot of N+1):
+// EXT[1000 + 2v] what was drawn (1 counter, 2 menu/card), EXT[1001 + 2v] counter x, EXT[1012..] box,
+// and a 2x2 glyph mask at EXT[1024 + v * 7424 ..]. A covered pixel is read from the other frame if it
+// is clean there, otherwise from the nearest clean neighbours.
+uint pv_sc() { return ext.e[1010] & 1u; }
+uvec4 pv_box(uint v) { uint a = ext.e[1012u + 2u * v], c = ext.e[1013u + 2u * v]; return uvec4(a & 0xffffu, a >> 16u, c & 0xffffu, c >> 16u); }   // box of the menu or of the HUD card
+bool pv_mk(uint v, ivec2 o) {
+	uint fl = ext.e[1000u + 2u * v];
+	if (fl == 0u) return false;
+	if ((fl & 2u) != 0u) { ivec4 b = ivec4(pv_box(v)); return o.x >= b.x && o.y >= b.y && o.x < b.z && o.y < b.w; }
+	ivec2 q = o - ivec2(int(ext.e[1001u + 2u * v]), 0);
+	if (q.x < 0 || q.y < 0 || q.x >= 1024 || q.y >= 928) return false;
+	uint i = uint((q.y >> 1) * 512 + (q.x >> 1));
+	return ((ext.e[1024u + v * 7424u + (i >> 5u)] >> (i & 31u)) & 1u) != 0u;
+}
+vec4 pv_raw(bool cur, ivec2 o) { o = clamp(o, ivec2(0), ivec2(3839, 2159)); return cur ? texelFetch(curt, o, 0) : texelFetch(prevt, o, 0); }
+vec4 PV_C;   // N+1 at the output pixel (set once by main)
+vec4 pv_fix(bool cur, ivec2 o) {
+	uint sc = pv_sc(), sx = cur ? sc : sc ^ 1u, so = cur ? sc ^ 1u : sc;
+	if (!pv_mk(sx, o)) return pv_raw(cur, o);
+	if ((ext.e[1000u + 2u * sx] & 2u) != 0u) return PV_C;   // sample landed on the menu/card: use N+1 at the output pixel
+	if (!pv_mk(so, o)) return pv_raw(!cur, o);
+	vec4 a = vec4(0.0); float n = 0.0; ivec2 q;   // 4 neighbours at 8 px
+	q = o + ivec2(8, 0);  if (!pv_mk(sx, q)) { a += pv_raw(cur, q); n += 1.0; }
+	q = o - ivec2(8, 0);  if (!pv_mk(sx, q)) { a += pv_raw(cur, q); n += 1.0; }
+	q = o + ivec2(0, 8);  if (!pv_mk(sx, q)) { a += pv_raw(cur, q); n += 1.0; }
+	q = o - ivec2(0, 8);  if (!pv_mk(sx, q)) { a += pv_raw(cur, q); n += 1.0; }
+	return n > 0.0 ? a / n : pv_raw(cur, o);
+}
+bool pv_any() { return (ext.e[1000] | ext.e[1002]) != 0u; }
+vec4 PVF(ivec2 o, int l) { return pv_any() ? pv_fix(false, o) : texelFetch(prevt, o, l); }
+vec4 CVF(ivec2 o, int l) { return pv_any() ? pv_fix(true, o) : texelFetch(curt, o, l); }
+#ifndef PV_NOSAMP
+bool pv_in(vec2 px) {   // bounding area of the two slots (menu or counter), with a margin
+	for (uint v = 0u; v < 2u; v++) {
+		uint fl = ext.e[1000u + 2u * v];
+		if ((fl & 2u) != 0u) { vec4 b = vec4(pv_box(v)); if (px.x > b.x - 4.0 && px.y > b.y - 4.0 && px.x < b.z + 4.0 && px.y < b.w + 4.0) return true; }
+		if ((fl & 1u) != 0u) { float x0 = float(ext.e[1001u + 2u * v]); if (px.x > x0 - 4.0 && px.x < x0 + 1028.0 && px.y < 932.0) return true; }
+	}
+	return false;
+}
+vec4 pv_bil(bool cur, vec2 px) { return pv_fix(cur, ivec2(floor(px))); }   // near the overlay: nearest pixel (1 fetch)
+vec4 PVL(vec2 uv, float l) { vec2 px = uv * vec2(3840.0, 2160.0); return pv_in(px) ? pv_bil(false, px) : textureLod(sampler2D(prevt, samp), uv, l); }
+vec4 CVL(vec2 uv, float l) { vec2 px = uv * vec2(3840.0, 2160.0); return pv_in(px) ? pv_bil(true, px) : textureLod(sampler2D(curt, samp), uv, l); }
+#define s4p(o) PVL(((o) + 0.5) / OS, 0.0).rgb
+#define s4q(o) CVL(((o) + 0.5) / OS, 0.0).rgb
+#define box4p(q) (0.25 * (PVL(((q) + vec2(-3.0, -3.0)) / OS, 0.0).rgb + PVL(((q) + vec2(3.0, -3.0)) / OS, 0.0).rgb + PVL(((q) + vec2(-3.0, 3.0)) / OS, 0.0).rgb + PVL(((q) + vec2(3.0, 3.0)) / OS, 0.0).rgb))
+#define box4q(q) (0.25 * (CVL(((q) + vec2(-3.0, -3.0)) / OS, 0.0).rgb + CVL(((q) + vec2(3.0, -3.0)) / OS, 0.0).rgb + CVL(((q) + vec2(-3.0, 3.0)) / OS, 0.0).rgb + CVL(((q) + vec2(3.0, 3.0)) / OS, 0.0).rgb))
+#endif
+
+const vec2 OS = vec2(3840.0, 2160.0);
+float maxc(vec3 v) { return max(v.r, max(v.g, v.b)); }
+vec3 s4(texture2D t, vec2 o) { return textureLod(sampler2D(t, samp), (o + 0.5) / OS, 0.0).rgb; }
+// Clamped bicubic: Catmull-Rom in 5 bilinear taps (corners dropped), clamped to the min/max of the
+// 4 surrounding texels to avoid halos.
+vec3 s4c(texture2D t, vec2 o) {
+	vec2 sp = o + 0.5, tp = floor(sp - 0.5) + 0.5, f = sp - tp;
+	vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+	vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f);
+	vec2 w12 = w1 + w2, t0 = (tp - 1.0) / OS, t3 = (tp + 2.0) / OS, t12 = (tp + w2 / w12) / OS;
+	vec3 c = textureLod(sampler2D(t, samp), vec2(t12.x, t0.y), 0.0).rgb * (w12.x * w0.y) + textureLod(sampler2D(t, samp), vec2(t0.x, t12.y), 0.0).rgb * (w0.x * w12.y)
+	       + textureLod(sampler2D(t, samp), t12, 0.0).rgb * (w12.x * w12.y) + textureLod(sampler2D(t, samp), vec2(t3.x, t12.y), 0.0).rgb * (w3.x * w12.y)
+	       + textureLod(sampler2D(t, samp), vec2(t12.x, t3.y), 0.0).rgb * (w12.x * w3.y);
+	c /= w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+	ivec2 p = clamp(ivec2(tp - 0.5), ivec2(0), ivec2(3838, 2158));
+	vec3 a = texelFetch(t, p, 0).rgb, b = texelFetch(t, p + ivec2(1, 0), 0).rgb, d = texelFetch(t, p + ivec2(0, 1), 0).rgb, e = texelFetch(t, p + ivec2(1, 1), 0).rgb;
+	return clamp(c, min(min(a, b), min(d, e)), max(max(a, b), max(d, e)));
+}
+// Wide light of N+1: average of 9 bilinear taps (3 px step). sp = luma spread of the taps over the
+// average luma (the box sits on an edge).
+vec3 lb9(vec2 o, out float sp) { vec3 a = vec3(0.0); float mn = 9.0, mx = -9.0;
+	for (int j = 0; j < 9; j++) { vec3 v = s4q(o + vec2(float(j % 3 - 1), float(j / 3 - 1)) * 3.0 + 0.5); a += v; float l = max(v.r, max(v.g, v.b)); mn = min(mn, l); mx = max(mx, l); }
+	a *= 1.0 / 9.0; sp = (mx - mn) / (max(a.r, max(a.g, a.b)) + 0.05); return a; }
+float gbd = -1.0;   // depth of the nearest texel found by the last mnear()
+// Motion vector of the nearest texel in the 3x3 neighbourhood.
+vec2 mnear(vec2 r, int RW, int RH) {
+	ivec2 lim = ivec2(max(RW - 2, 1), max(RH - 2, 1));   // the game leaves the last row/column empty
+	ivec2 p = clamp(ivec2(round(r)), ivec2(1), lim);
+	float bd = -1.0; vec2 bm = vec2(0.0);
+	float dz[9]; for (int j = 0; j < 9; j++) dz[j] = texelFetch(dpt, clamp(p + ivec2(j % 3 - 1, j / 3 - 1), ivec2(1), lim), 0).x;
+	ivec2 bq = ivec2(-1); for (int j = 0; j < 9; j++) if (dz[j] > bd) { bd = dz[j]; bq = clamp(p + ivec2(j % 3 - 1, j / 3 - 1), ivec2(1), lim); }
+	gbd = bd;
+	return bq.x < 0 ? bm : texelFetch(mvt, bq, 0).xy;
+}
+// t in [0,1] so that p - t*h goes at most half way to the border [0, W-1]
+float tlim(float p, float h, float W) {
+	if (h > 1e-4) return min(1.0, p / (2.0 * h));
+	if (h < -1e-4) return min(1.0, (W - 1.0 - p) / (-2.0 * h));
+	return 1.0;
+}
+bool hmov(vec2 q) { return texelFetch(hdt, clamp(ivec2(q) / 16, ivec2(0), ivec2(239, 134)), 0).b > 0.5; }   // HUD block that moves with the world
+bool hudat(vec2 q) { vec4 u = UITF(clamp(ivec2(round(q)), ivec2(0), ivec2(3839, 2159))); return max(u.a, maxc(u.rgb)) >= 0.02; }
+float hfrac(vec2 q) {   // fraction of HUD within 24 px of q
+	{ vec4 hq = texelFetch(hdt, clamp(ivec2(q) / 16, ivec2(0), ivec2(239, 134)), 0); if (hq.r < 0.5 || hq.b > 0.5) return 0.0; }   // no HUD nearby, or HUD that moves with the world
+	float n = float(hudat(q));
+	for (int j = 0; j < 8; j++) { vec2 d = vec2(j == 0 || j == 4 ? 0.0 : (j < 4 ? 1.0 : -1.0), j == 2 || j == 6 ? 0.0 : (j > 2 && j < 6 ? -1.0 : 1.0));
+		n += float(hudat(q + 12.0 * d)) + float(hudat(q + 24.0 * d)); }
+	float r = min(1.0, n * (3.0 / 17.0));
+	// A sample right on a thin HUD stroke counts as fully on the HUD.
+	if (r < 1.0) { float hc = n > 0.0 && hudat(q) ? 1.0 : 0.0;
+		for (int j = 0; j < 8 && hc == 0.0; j++) { vec2 d = vec2(j == 0 || j == 4 ? 0.0 : (j < 4 ? 1.0 : -1.0), j == 2 || j == 6 ? 0.0 : (j > 2 && j < 6 ? -1.0 : 1.0));
+			if (hudat(q + 3.0 * d)) hc = 1.0; }
+		r = max(r, hc); }
+	return r;
+}
+vec2 mraw(vec2 q, vec2 s, int RW, int RH, float k) {   // motion vector of the texel under q (4K pixels)
+	ivec2 p = clamp(ivec2(round((q + 0.5) * s - 0.5)), ivec2(1), ivec2(max(RW - 2, 1), max(RH - 2, 1)));
+	return texelFetch(mvt, p, 0).xy * k / s;
+}
+// Forward search: a moving object covers this point in the middle frame but has already left it in
+// N+1. Candidates are the raw vectors at 16/48/128 px in 8 directions; one is accepted if p - c/2
+// lands on the same object and that object is nearer than this point. The nearest wins.
+vec2 mfwd(vec2 pb, vec2 m, float zx, vec2 s, float k, int RW, int RH) {
+	ivec2 lim = ivec2(RW - 1, RH - 1);
+	float best = -1.0; vec2 bm = m;
+	for (int i = 0; i < 24; i++) {
+		float dist = i < 8 ? 16.0 : (i < 16 ? 48.0 : 128.0); int j = i & 7;
+		vec2 u = j == 0 ? vec2(1.0, 0.0) : j == 1 ? vec2(-1.0, 0.0) : j == 2 ? vec2(0.0, 1.0) : j == 3 ? vec2(0.0, -1.0) :
+		         j == 4 ? vec2(0.7, 0.7) : j == 5 ? vec2(-0.7, -0.7) : j == 6 ? vec2(0.7, -0.7) : vec2(-0.7, 0.7);
+		vec2 c = mraw(pb + u * dist, s, RW, RH, k); float lc = length(c), tc = 3.0 + 0.25 * lc;
+		if (lc <= 8.0 || length(c - m) <= tc) continue;
+		vec2 pp = pb - 0.5 * c;
+		float zp = texelFetch(dpt, clamp(ivec2(round((pp + 0.5) * s - 0.5)), ivec2(0), lim), 0).x;
+		if (zp > zx * 1.05 && zp > best && length(mraw(pp, s, RW, RH, k) - c) < tc) { best = zp; bm = c; }
+	}
+	return bm;
+}
+// Vector confirmation: reject the vector of the second lookup when it is much shorter than the first,
+// comes from something much nearer, and is not confirmed in a 3x3 neighbourhood of where it points.
+vec2 mconf(vec2 pb, vec2 r, vec2 r2, vec2 m1, vec2 m, vec2 s, float k, int RW, int RH) {
+	float l1 = length(m1), l2 = length(m);
+	if (!(l2 < 0.5 * l1)) return m;
+	ivec2 lim = ivec2(RW - 1, RH - 1);
+	// zs = depth of where the new vector came from (gbd of the mnear() call just before)
+	float zs = gbd, zx = texelFetch(dpt, clamp(ivec2(round(r)), ivec2(0), lim), 0).x;
+	if (!(zs > zx * 1.3)) return m;
+	float tol = 3.0 + 0.25 * l2;
+	for (int j = 0; j < 9; j++) {
+		vec2 q = pb - 0.5 * m + vec2(float(j % 3 - 1), float(j / 3 - 1)) * 3.0;
+		if (length(mnear((q + 0.5) * s - 0.5, RW, RH) * k / s - m) < tol) return m;
+	}
+	return m1;
+}
+void main() {
+	ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+	if (o.x >= 3840 + min(pc.EW, 0) || o.y >= 2160) return;
+	PV_C = texelFetch(curt, o, 0);
+	if (ui.w[408] == 0u || ui.w[407] != 4u) return;
+	if (ext.e[40] == 0x4C505A31u && uintBitsToFloat(ext.e[21]) >= 0.5) return;
+	int RW = max(int(ext.e[0]), 1), RH = max(int(ext.e[1]), 1);
+	bool still = ext.e[2] < uint(RW * RH) / 4000u || ext.e[6] * 200u > uint(max(RW / 4, 1) * max(RH / 4, 1));   // static scene or unreliable vectors: copy N+1
+	bool mm = ext.e[27] == 0x4D4D4150u;
+	bool pan = ext.e[31] == 0x50414E31u;
+	vec2 po = vec2(o);
+	vec3 c0 = CVF(o, 0).rgb; vec4 u = UITF(o);
+	if (lpz_cnt(o)) { imageStore(outi, o, vec4(c0, 1.0)); return; }   // overlay card and its margin: the real N+1
+	if (ui.w[0] != 0u && ui.w[2] != 0u && o.x >= 2570 && o.x < 2570 + 1200 && o.y >= 340 && o.y < 340 + 1464) { imageStore(outi, o, vec4(c0, 1.0)); return; }   // menu area: the real N+1
+	if (still && pan) {   // full-screen map: N+1 sampled half way along the transform found by vg_sync_pan
+		float pth = 0.5 * uintBitsToFloat(ext.e[28]), pcs = cos(pth), psn = sin(pth); vec2 t = vec2(uintBitsToFloat(ext.e[29]), uintBitsToFloat(ext.e[30]));
+		float kz = 1.0 + uintBitsToFloat(ext.e[7]), kh = sqrt(max(kz, 0.5)); vec2 tA = abs(kz - 1.0) > 1e-4 ? t * (kh - 1.0) / (kz - 1.0) : 0.5 * t;
+		vec2 d = po - vec2(1920.0, 1080.0) - tA;
+		vec3 cm = s4q(kh * vec2(pcs * d.x - psn * d.y, psn * d.x + pcs * d.y) + vec2(1920.0, 1080.0) + t);
+		// Static parts (tabs, legend, cursor): unchanged in place and with detail around them.
+		if (maxc(abs(c0 - PVF(o, 0).rgb)) < 3.0 / 255.0) { float l0 = dot(c0, vec3(0.299, 0.587, 0.114)), gr = 0.0;
+			for (int j = 0; j < 4; j++) { ivec2 q = clamp(o + ivec2(j == 0 ? 3 : (j == 1 ? -3 : 0), j == 2 ? 3 : (j == 3 ? -3 : 0)), ivec2(0), ivec2(3839, 2159));
+				gr = max(gr, abs(dot(texelFetch(curt, q, 0).rgb, vec3(0.299, 0.587, 0.114)) - l0)); }
+			if (gr > 0.06) cm = c0; }
+		imageStore(outi, o, vec4(cm, 1.0)); return;
+	}
+	// Minimap: N+1 sampled half way along the rotation + translation found by vg_sync_mmap.
+	if (mm && o.x >= 84 && o.x < 648 && o.y >= 1772 && o.y < 2078) {
+		float th = 0.5 * uintBitsToFloat(ext.e[24]); vec2 t = 0.5 * vec2(uintBitsToFloat(ext.e[25]), uintBitsToFloat(ext.e[26]));
+		vec2 d = po - vec2(366.0, 1925.0); float cs = cos(th), sn = sin(th);
+		vec3 cm = s4q(vec2(cs * d.x - sn * d.y, sn * d.x + cs * d.y) + vec2(366.0, 1925.0) + t);
+		if (maxc(abs(c0 - PVF(o, 0).rgb)) < 8.0 / 255.0) cm = c0;
+		imageStore(outi, o, vec4(cm, 1.0)); return;
+	}
+	// Game HUD (unless it moves with the world) and static scenes: copy N+1.
+	vec4 hq0 = texelFetch(hdt, clamp(o / 16, ivec2(0), ivec2(239, 134)), 0); bool hm = hq0.b > 0.5;
+	if ((max(u.a, maxc(u.rgb)) >= 0.02 && !hm) || still) { imageStore(outi, o, vec4(c0, 1.0)); return; }
+	vec2 s = vec2(RW, RH) / OS;
+	float k = float(RW) / float(pc.EW);
+	ivec2 bi = o / 4;
+	// Block decisions from vg_sync_gdec.
+	uvec4 DA = LDA(bi.y * 960 + bi.x);
+	vec2 m = unpackHalf2x16(DA.x), ho = unpackHalf2x16(DA.y), wa = unpackHalf2x16(DA.z), hg = unpackHalf2x16(DA.w);
+	float wh = abs(wa.x); bool oka = wa.x > 0.0; float ha = wa.y, hbq = hg.x, gcar = hg.y;
+	vec2 vcar = vec2(0.0), vnpc = vec2(0.0); bool vdl = false;   // read only when the car-shadow code needs them
+	// Smooth vector between blocks: one bilinear read of m; used when it stays close to the block's own m
+	// (same surface), otherwise (object edge) the block vector is kept.
+	{ vec2 ml = textureLod(sampler2D(dmt, samp), (po + 0.5) / vec2(3840.0, 2160.0), 0.0).xy; if (length(ml - m) < MLT + 0.05 * length(m)) m = ml; }
+	vec2 h = 0.5 * m;
+	// Shadow inherits the vector (EXT[100]): near a car with a different vector, if N+1 and N warped to
+	// the middle by the pixel's own vector disagree and the car's vector makes them match, the pixel
+	// moves with the car.
+	if (uintBitsToFloat(ext.e[100]) >= 0.5) {
+		if (!vdl) { vdl = true; uvec2 DB = LDB(bi.y * 960 + bi.x); vcar = unpackHalf2x16(DB.x); vnpc = unpackHalf2x16(DB.y); }
+		// Only vnpc is tried: it comes from a point nearer than this one.
+		bool c1 = false, c2 = length(vnpc - m) > 8.0 && length(vnpc) > 8.0;
+		// Only in the lower part of a rigid-object box (shadow and ground next to it).
+		if (c2) { bool cx = false;
+			[[dont_unroll]] for (uint kc = 0u; kc < min(rg.r[7], 8u) && !cx; kc++) { uint o = 64u + 16u * kc;
+				vec4 bx = 4.0 * vec4(uintBitsToFloat(rg.r[o + 7u]), uintBitsToFloat(rg.r[o + 8u]), uintBitsToFloat(rg.r[o + 9u]) + 1.0, uintBitsToFloat(rg.r[o + 10u]) + 1.0);
+				cx = po.x >= bx.x - 48.0 && po.x <= bx.z + 48.0 && po.y >= mix(bx.y, bx.w, 0.4) && po.y <= bx.w + 64.0; }
+			c2 = cx; }
+		if (c1 || c2) {   // candidates: own vector, vcar, vnpc; 3 taps each
+			float eo = 0.0, eb = 0.0; vec2 best = m;
+			[[dont_unroll]] for (int j = 0; j < 3; j++) {
+				if ((j == 1 && !c1) || (j == 2 && !c2)) continue;
+				vec2 v = j == 0 ? m : (j == 1 ? vcar : vnpc), hv = 0.5 * v; vec3 dd = vec3(0.0);
+				[[dont_unroll]] for (int t = -1; t <= 1; t++) { vec2 d = vec2(3.0 * float(t), 0.0); dd += abs(s4q(po - hv + d) - s4p(po + hv + d)); }
+				float ev = dot(dd, vec3(1.0 / 3.0));
+				if (j == 0) { eo = ev; eb = eo * 0.6 - 0.03; if (eo <= 0.15) break; }
+				else if (ev < eb) { eb = ev; best = v; }
+			}
+			m = best; h = 0.5 * m;
+		}
+	}
+	// Decision map (vg_sync_decb): r = wbg, g = w0, b = border weight of N, a = soft-blend map.
+	vec2 dsc = vec2(1.0 / 4.0, 1.0 / 4.0), dof = vec2(0.5 - 1.5 / 4.0);
+	float z = (ui.w[501] & 1u) != 0u ? hq0.g : 0.0;
+	const bool bic = false;
+	vec4 dwa = textureLod(sampler2D(dct, samp), (po * dsc + dof) / vec2(960.0, 540.0), 0.0);
+	// Main source: N+1 pulled back half a vector.
+	vec2 qc = po - min(tlim(po.x, h.x, OS.x), tlim(po.y, h.y, OS.y)) * h; vec3 ca = s4q(qc);
+	// The N+1 sample landed on the overlay box: use N at po + h instead.
+	if (uintBitsToFloat(ext.e[102]) >= 0.5 && (ext.e[1000u + 2u * pv_sc()] & 2u) != 0u && pv_mk(pv_sc(), ivec2(floor(qc)))) {
+		vec2 qn2 = po + min(tlim(po.x, -h.x, OS.x), tlim(po.y, -h.y, OS.y)) * h;
+		if (!pv_mk(pv_sc() ^ 1u, ivec2(floor(qn2)))) ca = s4p(qn2);
+	}
+	// Near the HUD the N-based weights are reduced.
+	{ float hn = dwa.b > 0.0 ? hbq : 0.0; dwa.b *= 1.0 - hn; dwa.r = max(dwa.r, dwa.b); }
+	{ float hw = dwa.r > 0.0 ? hbq : 0.0; dwa.r *= 1.0 - hw; }
+	float hb = ha > 0.0 ? hbq : 0.0;
+	vec3 cna = vec3(0.0);
+	if (dwa.r > 0.0 || ha > 0.0) { vec2 qn = po + min(tlim(po.x, -h.x, OS.x), tlim(po.y, -h.y, OS.y)) * h; cna = s4p(qn); }
+	float lgt = 0.0;
+	bool shg = ext.e[40] == 0x4C505A31u && uintBitsToFloat(ext.e[45]) > 0.5;
+	// wbg = weight of N (wrong layer in N+1); w0 = weight of "no motion".
+	float wbg = dwa.r, w0 = dwa.g * (1.0 - dwa.b);
+	vec3 c = ca;
+	vec2 bqi = po + min(tlim(po.x, -h.x, OS.x), tlim(po.y, -h.y, OS.y)) * h;
+	vec3 cn = (wbg > 0.0 || ha > 0.0) ? cna : vec3(0.0);
+	// Soft blend: where the source changes or the choice is undecided, the sources are read with
+	// 4 taps at +-0.75 px.
+	vec3 c0i = c0;
+	float ub = dwa.a;
+	if (ub > 0.01) {
+		vec2 qa = po - min(tlim(po.x, h.x, OS.x), tlim(po.y, h.y, OS.y)) * h;
+		vec3 cb = vec3(0.0), nb = vec3(0.0), zb = vec3(0.0);
+		bool un = wbg > 0.0 || ha > 0.0;
+		for (int j = 0; j < 4; j++) { vec2 d = vec2((j & 1) != 0 ? 0.75 : -0.75, (j & 2) != 0 ? 0.75 : -0.75);
+			cb += s4q(qa + d); zb += s4q(po + d); if (un) nb += s4p(bqi + d); }
+		c = mix(c, 0.25 * cb, ub); c0i = mix(c0i, 0.25 * zb, ub); if (un) cn = mix(cn, 0.25 * nb, ub);
+	}
+	// Near the HUD: if the place kept its light between N and N+1 but the pushed N arrives with a
+	// different light, keep N+1 in place (5-tap cross averages).
+	if (ha > 0.0) {
+		vec3 p1 = s4q(po) + s4q(po + vec2(4.0, 0.0)) + s4q(po - vec2(4.0, 0.0)) + s4q(po + vec2(0.0, 4.0)) + s4q(po - vec2(0.0, 4.0));
+		vec3 pn = s4p(po) + s4p(po + vec2(4.0, 0.0)) + s4p(po - vec2(4.0, 0.0)) + s4p(po + vec2(0.0, 4.0)) + s4p(po - vec2(0.0, 4.0));
+		vec3 qn = s4p(bqi) + s4p(bqi + vec2(4.0, 0.0)) + s4p(bqi - vec2(4.0, 0.0)) + s4p(bqi + vec2(0.0, 4.0)) + s4p(bqi - vec2(0.0, 4.0));
+		float l1 = maxc(p1) * 0.2, dcn = abs(maxc(qn) * 0.2 - l1), dpl = abs(maxc(pn) * 0.2 - l1);
+		cn = mix(cn, c0i, clamp((dcn - dpl - 0.04) / 0.04, 0.0, 1.0));
+	}
+	// Narrow gap: the N source (bqi) is itself on a foreground object and N+1 here is already the
+	// background -> keep the gap as it is in N+1.
+	if (wbg > 0.0) {
+		float Lh = length(m), tlh = 3.0 + 0.25 * Lh;
+		float occ = clamp(length(mraw(bqi, s, RW, RH, k) - m) / tlh - 1.0, 0.0, 1.0);
+		vec3 cw = cn;   // only for the N background (wbg); the HUD blend below keeps cn
+		if (occ > 0.0 && length(mraw(po, s, RW, RH, k) - m) < tlh) cw = mix(cn, c0i, occ);
+		c = mix(c, cw, wbg);
+	}
+	// Outline override: sample along the pixel's own vector.
+	if (wh > 0.0) c = mix(c, oka ? s4q(po - min(tlim(po.x, ho.x, OS.x), tlim(po.y, ho.y, OS.y)) * ho)
+	                            : s4p(po + min(tlim(po.x, -ho.x, OS.x), tlim(po.y, -ho.y, OS.y)) * ho), wh);
+	if (ha > 0.0) {   // the scene behind the HUD only exists in N
+		float wa = 1.0 - ha, wb = ha * (1.0 - hb), sw = wa + wb;
+		c = sw > 1e-3 ? (wa * c + wb * cn) / sw : c0i;
+	}
+	// "No motion" as a light ratio: on the same object that really moves (still camera), detail follows
+	// the object and only the wide light stays in place: c * light(N+1 here) / light(N+1 at the source).
+	// Otherwise w0 blends to N+1 in place.
+	bool rz = false;
+	if (w0 > 0.01) {
+		vec2 qo = po - min(tlim(po.x, h.x, OS.x), tlim(po.y, h.y, OS.y)) * h;
+		float Lm = length(m), tl = 3.0 + 0.25 * Lm;
+		// Still camera only: of the 16 fixed screen points, at most 6 moving.
+		bool cst = false;
+		if ((ui.w[11] & 1u) == 0u && Lm > 12.0 && length(mraw(qo, s, RW, RH, k) - m) < tl && length(mraw(po, s, RW, RH, k) - m) < tl) {
+			int nm = 0;
+			for (int j = 0; j < 16; j++) nm += int(rg.r[16 + j]);   // flags computed once per frame
+			cst = nm <= 6;
+		}
+		if (cst) {
+			float sp0, sp1;
+			vec3 rr = (lb9(po, sp0) + 0.02) / (lb9(qo, sp1) + 0.02), lr = abs(log2(rr));
+			float kr = clamp(1.5 - 2.5 * max(lr.r, max(lr.g, lr.b)), 0.0, 1.0);
+			vec3 alt = mix(c0i, c * clamp(rr, vec3(0.5), vec3(2.0)), kr);
+			// The light box sits on an edge and the two warped sources disagree (wrong motion there):
+			// fall back to N+1 in place.
+			float er = maxc(abs(ca - s4p(bqi)));
+			float ge = clamp((max(sp0, sp1) - 0.05) / 0.05, 0.0, 1.0) * clamp((er - 0.03) / 0.03, 0.0, 1.0);
+			// Same rigid object at all three points (e.g. a spinning wheel): no fallback.
+			if (length(mraw(bqi, s, RW, RH, k) - m) < tl) ge = 0.0;
+			c = mix(c, mix(alt, c0i, ge), w0); rz = true;
+		}
+	}
+	if (!rz) c = mix(c, c0i, w0);
+	// Car shadow on still ground: still ground, same surface in N and N+1, only the brightness changes
+	// (same chroma) -> blend towards the N/N+1 average.
+	if ((ui.w[11] & 1u) == 0u) {   // skipped in light mode
+		float Lr = length(mraw(po, s, RW, RH, k));
+		float st = clamp(1.0 - (max(length(m), Lr) - 1.5) / 1.5, 0.0, 1.0);
+		if (st > 0.0) {
+			ivec2 g = clamp(ivec2(round((po + 0.5) * s - 0.5)), ivec2(0), ivec2(RW - 1, RH - 1));
+			float z1 = texelFetch(dpt, g, 0).x, z0 = texelFetch(pdht, min(g / 2, textureSize(pdht, 0) - 1), 0).x;   // half-res depth of N
+			st *= z1 > 1e-5 ? clamp(1.0 - (abs(z1 - z0) / z1 - 0.03) / 0.03, 0.0, 1.0) : 0.0;
+		}
+		if (st > 0.0) {
+			vec3 a1 = vec3(0.0), a0 = vec3(0.0);
+			for (int j = 0; j < 5; j++) { vec2 d = j == 0 ? vec2(0.0) : vec2(j == 1 ? 2.0 : (j == 2 ? -2.0 : 0.0), j == 3 ? 2.0 : (j == 4 ? -2.0 : 0.0));
+				a1 += s4q(po + d); a0 += s4p(po + d); }
+			a1 *= 0.2; a0 *= 0.2;
+			float dl = abs(dot(a0 - a1, vec3(1.0 / 3.0)));
+			float ch = maxc(abs(a0 / (a0.r + a0.g + a0.b + 0.03) - a1 / (a1.r + a1.g + a1.b + 0.03)));
+			float ws = st * clamp((dl - 0.03) / 0.03, 0.0, 1.0) * clamp(1.0 - (ch - 0.04) / 0.03, 0.0, 1.0);
+			if (ws > 0.0) {
+				// The shadow moves with the car: light taken from N+1 at x - vc/2 and N at x + vc/2 (vc = vector of
+				// the passing car); the ground texture stays the one of N+1 in place.
+				vec3 avg = 0.5 * (PVF(o, 0).rgb + c0);
+				if (!vdl) { vdl = true; uvec2 DB = LDB(bi.y * 960 + bi.x); vcar = unpackHalf2x16(DB.x); vnpc = unpackHalf2x16(DB.y); }
+				float car = clamp((length(vcar) - 8.0) / 8.0, 0.0, 1.0);
+				vec3 tgt = avg;
+				if (car > 0.0) {
+					vec3 l1 = vec3(0.0), l0 = vec3(0.0);
+					for (int j = 0; j < 5; j++) { vec2 d = j == 0 ? vec2(0.0) : vec2(j == 1 ? 2.0 : (j == 2 ? -2.0 : 0.0), j == 3 ? 2.0 : (j == 4 ? -2.0 : 0.0));
+						l1 += s4q(po - 0.5 * vcar + d); l0 += s4p(po + 0.5 * vcar + d); }
+					float lm = 0.1 * dot(l1 + l0, vec3(1.0 / 3.0)), lh = dot(a1, vec3(1.0 / 3.0));
+					tgt = mix(avg, c0 * clamp((lm + 0.02) / (lh + 0.02), 0.25, 4.0), car);
+				}
+				c = mix(c, tgt, ws);
+			}
+		}
+	}
+	// Shadow of a moving object over moving ground (EXT[45]): where the two sources disagree in light
+	// only (same chroma, same surface), keep the texture and take the light half way along the
+	// object's vector (vnpc).
+	if (shg && length(m) > 3.0) {
+		if (gcar > 0.0) { if (!vdl) { vdl = true; uvec2 DB = LDB(bi.y * 960 + bi.x); vcar = unpackHalf2x16(DB.x); vnpc = unpackHalf2x16(DB.y); }
+			vec3 q1 = vec3(0.0), q0 = vec3(0.0), r1 = vec3(0.0), r0 = vec3(0.0);
+			for (int j = 0; j < 5; j++) { vec2 d = j == 0 ? vec2(0.0) : vec2(j == 1 ? 3.0 : (j == 2 ? -3.0 : 0.0), j == 3 ? 3.0 : (j == 4 ? -3.0 : 0.0));
+				q1 += s4q(po - h + d); q0 += s4p(po + h + d); }
+			q1 *= 0.2; q0 *= 0.2;
+			float e1 = dot(q1, vec3(1.0 / 3.0)), e0 = dot(q0, vec3(1.0 / 3.0)), dl = abs(e1 - e0);
+			float ch = maxc(abs(q1 / (q1.r + q1.g + q1.b + 0.03) - q0 / (q0.r + q0.g + q0.b + 0.03)));
+			float wg = gcar * clamp((dl - 0.03) / 0.03, 0.0, 1.0) * clamp(1.0 - (ch - 0.04) / 0.03, 0.0, 1.0);
+			if (wg > 0.0) {
+				ivec2 lim = ivec2(RW - 1, RH - 1);
+				float zi = texelFetch(dpt, clamp(ivec2(round((po + 0.5) * s - 0.5)), ivec2(0), lim), 0).x;
+				float za = texelFetch(dpt, clamp(ivec2(round((po + h + 0.5) * s - 0.5)), ivec2(0), lim), 0).x;
+				float zc = texelFetch(dpt, clamp(ivec2(round((po - h + 0.5) * s - 0.5)), ivec2(0), lim), 0).x;
+				wg *= zi > 1e-5 ? clamp(1.0 - (abs(za - zi) / zi - 0.08) / 0.08, 0.0, 1.0) * clamp(1.0 - (abs(zc - zi) / zi - 0.08) / 0.08, 0.0, 1.0) : 0.0;
+			}
+			if (wg > 0.0) {
+				for (int j = 0; j < 5; j++) { vec2 d = j == 0 ? vec2(0.0) : vec2(j == 1 ? 3.0 : (j == 2 ? -3.0 : 0.0), j == 3 ? 3.0 : (j == 4 ? -3.0 : 0.0));
+					r1 += s4q(po - 0.5 * vnpc + d); r0 += s4p(po + 0.5 * vnpc + d); }
+				float lm = 0.1 * dot(r1 + r0, vec3(1.0 / 3.0)), lc = 0.5 * (e1 + e0);
+				if (uintBitsToFloat(ext.e[45]) > 1.5) {   // level 2: light from N+1 only, ratio against the source that was used
+					float zq = texelFetch(dpt, clamp(ivec2(round((po - 0.5 * vnpc + 0.5) * s - 0.5)), ivec2(0), ivec2(RW - 1, RH - 1)), 0).x;
+					float zi2 = texelFetch(dpt, clamp(ivec2(round((po + 0.5) * s - 0.5)), ivec2(0), ivec2(RW - 1, RH - 1)), 0).x;
+					wg *= zi2 > 1e-5 ? clamp(1.0 - (abs(zq - zi2) / zi2 - 0.08) / 0.08, 0.0, 1.0) : 0.0;   // sample on the object itself: skip
+					float lu = dot(c, vec3(1.0 / 3.0));
+					lm = 0.2 * dot(r1, vec3(1.0 / 3.0)); lc = abs(e1 - lu) < abs(e0 - lu) ? e1 : e0; }
+				c = mix(c, c * clamp((lm + 0.02) / (lc + 0.02), 0.5, 2.0), wg);
+			}
+		}
+	}
+	// HUD zone weight: towards N+1 in place.
+	c = mix(c, c0i, z);
+	if (lgt > 0.0) c = mix(c, 0.5 * (PVF(o, 0).rgb + c0), lgt);
+	imageStore(outi, o, vec4(c, 1.0));
+}

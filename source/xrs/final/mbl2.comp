@@ -1,0 +1,6 @@
+// (TEST92-BLUR2) mbl2: vg_sync_mbl + blur2 on the generated frame (source in mbl2.glsl)
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "mbl2.glsl"
