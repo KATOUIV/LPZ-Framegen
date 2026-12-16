@@ -1,0 +1,147 @@
+// (TEST90 WP2, lwa2) = vg_sync_lwa + sombra2 B (EXT[113] 1 or 3): "the light follows whoever casts the shadow".
+// With a valid camera of the frame (cam2, EXT[115..122]) each 16x16 texel of static, lying ground looks for the moving thing
+// around it (24 points at 32/80/160 px whose game vector the camera does not explain) whose vector differs most from the
+// ground's; where the wide light of N and N+1 disagrees along the ground vector and agrees along that caster's vector, the
+// texel gets a weight (a) and the caster's half vector (g, b; 1 px steps, 0 = none). Texel (0,0) carries the frame mark:
+// a = 0 = this frame uses the caster path (lap2), a = 1 = today's output (r, 0, 0, 1) in every texel. r is always today's.
+// XRS Sync - shadow light: mask of where the light stays fixed on screen while the ground moves
+// (240x135). Mask = light matches better in place than along the motion vector, flat depth in the 3x3
+// neighbourhood, and the generated frame misses the average light of the two real frames.
+// In: 16x16 light, motion vectors, depth, EXT, UI. Out: rgba8 240x135 (r = mask).
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+layout(binding = 0) uniform sampler samp;
+layout(binding = 1) uniform texture2D l16;   // r = N, g = N+1, b = generated
+layout(binding = 2) uniform texture2D mvt;   // motion vectors of N+1
+layout(binding = 3) uniform texture2D dpt;   // depth of N+1
+layout(std430, binding = 4) readonly buffer EXTB { uint e[]; } ext;
+layout(std430, binding = 5) readonly buffer UIB { uint w[]; } ui;
+layout(binding = 6, rgba8) uniform coherent image2D outm;   // (sombra_fix) read: this texel as the previous mid frame left it (only lwa2 writes it)
+const vec2 OS = vec2(OUT_W, OUT_H), LS = vec2(OQ16W, OQ16H);
+// Motion vector of the nearest texel in the 3x3 neighbourhood (reversed Z: larger = nearer).
+vec2 mnear(vec2 r, int RW, int RH) {
+	ivec2 lim = ivec2(max(RW - 2, 1), max(RH - 2, 1));
+	ivec2 p = clamp(ivec2(round(r)), ivec2(1), lim);
+	float bd = -1.0; vec2 bm = vec2(0.0);
+	float dz[9]; for (int j = 0; j < 9; j++) dz[j] = texelFetch(dpt, clamp(p + ivec2(j % 3 - 1, j / 3 - 1), ivec2(1), lim), 0).x;
+	ivec2 bq = ivec2(-1); for (int j = 0; j < 9; j++) if (dz[j] > bd) { bd = dz[j]; bq = clamp(p + ivec2(j % 3 - 1, j / 3 - 1), ivec2(1), lim); }
+	return bq.x < 0 ? bm : texelFetch(mvt, bq, 0).xy;
+}
+vec4 L(vec2 g) { return textureLod(sampler2D(l16, samp), (g + 0.5) / LS, 0.0); }
+// sombra2 B weight of a caster half vector hv at this texel (the formula of TEST90 WP2, unchanged): the wide light of N at +half
+// and of N+1 at -half disagrees along the ground vector (eg) and agrees along the caster's (es); both ends of the caster path on
+// the same surface as here. 0 when the path leaves the screen.
+float wcast(ivec2 hv, float eg, vec2 g, vec2 pc4, vec2 s, ivec2 lim1, float zc) {
+	vec2 sa = pc4 + vec2(hv), sb = pc4 - vec2(hv);
+	if (!(min(min(sa.x, sa.y), min(sb.x, sb.y)) >= 0.0 && max(sa.x, sb.x) < OS.x && max(sa.y, sb.y) < OS.y)) return 0.0;
+	float a1 = L(g + vec2(hv) / 16.0).r, b1 = L(g - vec2(hv) / 16.0).g, es = abs(a1 - b1) / (0.5 * (a1 + b1) + 0.02);
+	float w = clamp((eg - 0.08) / 0.08, 0.0, 1.0) * clamp((0.5 * eg - 0.03 - es) / 0.04, 0.0, 1.0);
+	if (w > 0.0) {
+		float za = texelFetch(dpt, clamp(ivec2(round((sa + 0.5) * s - 0.5)), ivec2(1), lim1), 0).x;
+		float zb = texelFetch(dpt, clamp(ivec2(round((sb + 0.5) * s - 0.5)), ivec2(1), lim1), 0).x;
+		w *= clamp(1.0 - (abs(za - zc) / zc - 0.08) / 0.08, 0.0, 1.0) * clamp(1.0 - (abs(zb - zc) / zc - 0.08) / 0.08, 0.0, 1.0);
+	}
+	return w;
+}
+// (RC18 carga_auto) Adaptive load: EXT 35 = 0 -> 1.0 (always, the path as before); 1 = fading out, 2 = fading back in, over 0.5 s of
+// GPU clock (99 824 ticks/ms) from EXT 34 (the mid list's start stamp, UI 402, when the host switched). Car shadows B and XRS Smoothing.
+float lpz_cg() { uint d = ext.e[35]; if (d == 0u) return 1.0; float x = clamp(float(ui.w[402] - ext.e[34]) * (1.0 / 49912000.0), 0.0, 1.0); return d == 1u ? 1.0 - x : x; }
+void main() {
+	if ((ui.w[11] & 1u) != 0u) return;   // light mode: shadow passes off
+	if (ext.e[39] == 0x43475031u) return;   // (RC20) Adaptive load paused (EXT 39 = 'CGP1'): only lap2 reads this, and it is cut too
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	if (p.x >= OQ16W + min(pc.EW, 0) || p.y >= OQ16H) return;
+	if (ui.w[408] == 0u || ui.w[407] != 4u) return;
+	int RW = max(int(ext.e[0]), 1), RH = max(int(ext.e[1]), 1);
+	vec2 s = vec2(RW, RH) / OS;
+	float k = float(RW) / float(max(pc.EW, 1));
+	vec2 pc4 = vec2(p * 16 + 8);
+	vec2 m = mnear((pc4 + 0.5) * s - 0.5, RW, RH) * k / s;
+	m = mnear((pc4 - 0.5 * m + 0.5) * s - 0.5, RW, RH) * k / s;
+	vec2 H = 0.5 * m / 16.0, g = vec2(p);
+	// Light difference along the motion vector (sA) and in place (zA) over a 5x5 window.
+	float sA = 0.0, sM = 0.0, zA = 0.0, zM = 0.0;
+	for (int j = -2; j <= 2; j++) for (int i = -2; i <= 2; i++) {
+		vec2 q = g + vec2(i, j);
+		float a = L(q + H).r, b = L(q - H).g; sA += abs(a - b); sM += a + b;
+		vec2 z = texelFetch(l16, clamp(ivec2(q), ivec2(0), ivec2(OQ16W - 1, OQ16H - 1)), 0).rg; zA += abs(z.r - z.g); zM += z.r + z.g;
+	}
+	float cS = (sA / 25.0) / (sM / 50.0 + 0.03), cZ = (zA / 25.0) / (zM / 50.0 + 0.03);
+	bool alt = cZ < 0.5 * cS && cS > 0.06;
+	bool errl = false; float zmin = 1e30, zmax = -1e30;
+	ivec2 lim = ivec2(RW - 1, RH - 1);
+	for (int j = 0; j < 9; j++) {
+		ivec2 q = clamp(p + ivec2(j % 3 - 1, j / 3 - 1), ivec2(0), ivec2(OQ16W - 1, OQ16H - 1));
+		vec3 l = texelFetch(l16, q, 0).rgb; float mn = 0.5 * (l.r + l.g);
+		errl = errl || abs(l.b - mn) / (mn + 0.05) > 0.06;
+		float z = texelFetch(dpt, clamp(ivec2(round((vec2(q * 16 + 8) + 0.5) * s - 0.5)), ivec2(0), lim), 0).x;
+		zmin = min(zmin, z); zmax = max(zmax, z);
+	}
+	bool uni = (zmax - zmin) < 0.12 * max(zmax, 1e-6);
+	float r0 = (alt && uni && errl) ? 1.0 : 0.0;
+	float sv = ext.e[40] == 0x4C505A31u ? uintBitsToFloat(ext.e[113]) : 0.0;
+	if (!(((sv > 0.5 && sv < 1.5) || (sv > 2.5 && sv < 3.5)) && ext.e[122] == 1u)) { imageStore(outm, p, vec4(r0, 0.0, 0.0, 1.0)); return; }   // uniform
+	// ---- sombra2 B
+	vec3 cw = vec3(uintBitsToFloat(ext.e[115]), uintBitsToFloat(ext.e[116]), uintBitsToFloat(ext.e[117]));
+	vec3 ct = vec3(uintBitsToFloat(ext.e[118]), uintBitsToFloat(ext.e[119]), uintBitsToFloat(ext.e[120])); float cf = uintBitsToFloat(ext.e[121]);
+	mat3 R = mat3(1.0); { float th = length(cw); if (th >= 1e-12) { vec3 a = cw / th; float c = cos(th), sn = sin(th), ic = 1.0 - c;
+		R = mat3(c + a.x * a.x * ic, a.y * a.x * ic + a.z * sn, a.z * a.x * ic - a.y * sn,
+		         a.x * a.y * ic - a.z * sn, c + a.y * a.y * ic, a.z * a.y * ic + a.x * sn,
+		         a.x * a.z * ic + a.y * sn, a.y * a.z * ic - a.x * sn, c + a.z * a.z * ic); } }
+	ivec2 lim1 = ivec2(max(RW - 2, 1), max(RH - 2, 1));
+	// receiver: static world (the camera explains its vector within 2 px of the 960 grid), lying down (depth grows downwards)
+	// and moving on screen
+	ivec2 tc = clamp(ivec2(round((pc4 + 0.5) * s - 0.5)), ivec2(1), lim1);
+	float zc = texelFetch(dpt, tc, 0).x; vec2 gv = texelFetch(mvt, tc, 0).xy * k / s;
+	float zu = texelFetch(dpt, clamp(ivec2(round((pc4 + vec2(0.0, -PXS(32.0)) + 0.5) * s - 0.5)), ivec2(1), lim1), 0).x;
+	float zd = texelFetch(dpt, clamp(ivec2(round((pc4 + vec2(0.0, PXS(32.0)) + 0.5) * s - 0.5)), ivec2(1), lim1), 0).x;
+	bool rec = zc > 1e-6 && (zd - zu) > 0.03 * zc && dot(gv, gv) > PXS(6.0) * PXS(6.0);   // moving ground only (as the screen-fixed light test): still ground stays with the 31h rule
+	if (rec) { vec2 xy = (pc4 * 0.25 - vec2(OQ8W, OQ8H)) / cf; vec3 Q = R * (vec3(xy, 1.0) / zc) + ct;
+		rec = length(gv - 4.0 * (cf * Q.xy / Q.z - cf * xy)) <= PXS(8.0); }
+	float wgt = 0.0; ivec2 code = ivec2(0);
+	// (sombra_fix, EXT[127]) temporal stability of B: the texel as the previous mid frame left it (a < 1 = B ran there)
+	bool sfx = ext.e[40] == 0x4C505A31u && uintBitsToFloat(ext.e[127]) > 0.5;
+	vec4 pv = sfx ? imageLoad(outm, p) : vec4(0.0, 0.0, 0.0, 1.0);
+	bool pok = sfx && p != ivec2(0) && pv.a < 254.5 / 255.0 && pv.g > 0.5 / 255.0 && uintBitsToFloat(ext.e[126]) > 0.3;   // ramp > 0.25: not the first B frame of this list (the texel is lwa2's own)
+	float egk = 0.0;
+	if (rec) {
+		float best = 0.0; vec2 vs = gv;
+		[[dont_unroll]] for (int j = 0; j < 24; j++) {
+			float a = float(j & 7) * 0.785398, rr = j < 8 ? PXS(32.0) : (j < 16 ? PXS(80.0) : PXS(160.0));
+			vec2 q = clamp(pc4 + rr * vec2(cos(a), sin(a)), vec2(0.0), OS - 1.0);
+			ivec2 t = clamp(ivec2(round((q + 0.5) * s - 0.5)), ivec2(1), lim1);
+			float z = texelFetch(dpt, t, 0).x; vec2 v = texelFetch(mvt, t, 0).xy * k / s;
+			vec2 xy = (q * 0.25 - vec2(OQ8W, OQ8H)) / cf; vec3 Q = R * (vec3(xy, 1.0) / max(z, 1e-6)) + ct;
+			float d = (z > 1e-6 && length(v - 4.0 * (cf * Q.xy / Q.z - cf * xy)) > PXS(8.0)) ? length(v - gv) : 0.0;   // moving thing only
+			if (d > best) { best = d; vs = v; }
+		}
+		ivec2 hv = ivec2(round(0.5 * vs));
+		vec2 qa = pc4 + 0.5 * gv, qb = pc4 - 0.5 * gv;
+		bool ing = min(min(qa.x, qa.y), min(qb.x, qb.y)) >= 0.0 && max(qa.x, qb.x) < OS.x && max(qa.y, qb.y) < OS.y;
+		// wide light of N at +half and of N+1 at -half along the ground vector (eg); along a caster's (es) in wcast
+		float a0 = L(g + gv / 32.0).r, b0 = L(g - gv / 32.0).g, eg = abs(a0 - b0) / (0.5 * (a0 + b0) + 0.02); egk = ing ? eg : 0.0;
+		if (best > PXS(8.0) && max(abs(hv.x), abs(hv.y)) <= 127) {
+			code = hv + 128;
+			if (ing) wgt = wcast(hv, eg, g, pc4, s, lim1, zc);
+		}
+		if (pok) {   // (sombra_fix) keep the previous caster while it still explains the light about as well as the new one
+			ivec2 hp = ivec2(round(pv.gb * 255.0)) - 128;
+			float wp = ing && max(abs(hp.x), abs(hp.y)) <= 127 ? wcast(hp, eg, g, pc4, s, lim1, zc) : 0.0;
+			if (wp > 0.0 && wp >= wgt - 0.35) { wgt = wp; code = hp + 128; }
+		}
+	}
+	if (pok) {   // (sombra_fix) weight slews: up at most 0.25 per mid frame; down at most 0.12 while the light along the ground still moves here
+		float w1 = pv.a, hold = rec ? clamp((egk - 0.04) / 0.04, 0.0, 1.0) : 0.0;
+		float lo = (w1 - 0.12) * hold;
+		if (wgt < lo) { wgt = lo; if (code.x == 0) code = ivec2(round(pv.gb * 255.0)); }
+		wgt = min(wgt, w1 + 0.25);
+	} else if (sfx && p != ivec2(0)) wgt = min(wgt, 0.25);   // first mid frame of B here: a quarter (bench: the rise limit is what stops the blink)
+	if (code.x == 0) wgt = 0.0;
+	if (p == ivec2(0)) wgt = 0.0;   // frame mark
+	wgt *= clamp(uintBitsToFloat(ext.e[126]), 0.0, 1.0) * lpz_cg();   // (TEST90-FINAL) cam2's ramp of B (1.0 once the camera has been valid 4 frames)
+	imageStore(outm, p, vec4(r0, vec2(code) / 255.0, min(wgt, 254.0 / 255.0)));
+}

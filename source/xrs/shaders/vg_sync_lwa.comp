@@ -1,0 +1,60 @@
+// XRS Sync - shadow light: mask of where the light stays fixed on screen while the ground moves
+// (240x135). Mask = light matches better in place than along the motion vector, flat depth in the 3x3
+// neighbourhood, and the generated frame misses the average light of the two real frames.
+// In: 16x16 light, motion vectors, depth, EXT, UI. Out: rgba8 240x135 (r = mask).
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(binding = 0) uniform sampler samp;
+layout(binding = 1) uniform texture2D l16;   // r = N, g = N+1, b = generated
+layout(binding = 2) uniform texture2D mvt;   // motion vectors of N+1
+layout(binding = 3) uniform texture2D dpt;   // depth of N+1
+layout(std430, binding = 4) readonly buffer EXTB { uint e[]; } ext;
+layout(std430, binding = 5) readonly buffer UIB { uint w[]; } ui;
+layout(binding = 6, rgba8) uniform writeonly image2D outm;
+const vec2 OS = vec2(OUT_W, OUT_H), LS = vec2(OQ16W, OQ16H);
+// Motion vector of the nearest texel in the 3x3 neighbourhood (reversed Z: larger = nearer).
+vec2 mnear(vec2 r, int RW, int RH) {
+	ivec2 lim = ivec2(max(RW - 2, 1), max(RH - 2, 1));
+	ivec2 p = clamp(ivec2(round(r)), ivec2(1), lim);
+	float bd = -1.0; vec2 bm = vec2(0.0);
+	float dz[9]; for (int j = 0; j < 9; j++) dz[j] = texelFetch(dpt, clamp(p + ivec2(j % 3 - 1, j / 3 - 1), ivec2(1), lim), 0).x;
+	ivec2 bq = ivec2(-1); for (int j = 0; j < 9; j++) if (dz[j] > bd) { bd = dz[j]; bq = clamp(p + ivec2(j % 3 - 1, j / 3 - 1), ivec2(1), lim); }
+	return bq.x < 0 ? bm : texelFetch(mvt, bq, 0).xy;
+}
+vec4 L(vec2 g) { return textureLod(sampler2D(l16, samp), (g + 0.5) / LS, 0.0); }
+void main() {
+	if ((ui.w[11] & 1u) != 0u) return;   // light mode: shadow passes off
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	if (p.x >= OQ16W + min(pc.EW, 0) || p.y >= OQ16H) return;
+	if (ui.w[408] == 0u || ui.w[407] != 4u) return;
+	int RW = max(int(ext.e[0]), 1), RH = max(int(ext.e[1]), 1);
+	vec2 s = vec2(RW, RH) / OS;
+	float k = float(RW) / float(max(pc.EW, 1));
+	vec2 pc4 = vec2(p * 16 + 8);
+	vec2 m = mnear((pc4 + 0.5) * s - 0.5, RW, RH) * k / s;
+	m = mnear((pc4 - 0.5 * m + 0.5) * s - 0.5, RW, RH) * k / s;
+	vec2 H = 0.5 * m / 16.0, g = vec2(p);
+	// Light difference along the motion vector (sA) and in place (zA) over a 5x5 window.
+	float sA = 0.0, sM = 0.0, zA = 0.0, zM = 0.0;
+	for (int j = -2; j <= 2; j++) for (int i = -2; i <= 2; i++) {
+		vec2 q = g + vec2(i, j);
+		float a = L(q + H).r, b = L(q - H).g; sA += abs(a - b); sM += a + b;
+		vec2 z = texelFetch(l16, clamp(ivec2(q), ivec2(0), ivec2(OQ16W - 1, OQ16H - 1)), 0).rg; zA += abs(z.r - z.g); zM += z.r + z.g;
+	}
+	float cS = (sA / 25.0) / (sM / 50.0 + 0.03), cZ = (zA / 25.0) / (zM / 50.0 + 0.03);
+	bool alt = cZ < 0.5 * cS && cS > 0.06;
+	bool errl = false; float zmin = 1e30, zmax = -1e30;
+	ivec2 lim = ivec2(RW - 1, RH - 1);
+	for (int j = 0; j < 9; j++) {
+		ivec2 q = clamp(p + ivec2(j % 3 - 1, j / 3 - 1), ivec2(0), ivec2(OQ16W - 1, OQ16H - 1));
+		vec3 l = texelFetch(l16, q, 0).rgb; float mn = 0.5 * (l.r + l.g);
+		errl = errl || abs(l.b - mn) / (mn + 0.05) > 0.06;
+		float z = texelFetch(dpt, clamp(ivec2(round((vec2(q * 16 + 8) + 0.5) * s - 0.5)), ivec2(0), lim), 0).x;
+		zmin = min(zmin, z); zmax = max(zmax, z);
+	}
+	bool uni = (zmax - zmin) < 0.12 * max(zmax, 1e-6);
+	imageStore(outm, p, vec4((alt && uni && errl) ? 1.0 : 0.0, 0.0, 0.0, 1.0));
+}

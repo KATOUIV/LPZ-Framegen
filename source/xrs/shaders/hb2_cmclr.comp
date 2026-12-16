@@ -1,0 +1,40 @@
+// UI mask bookkeeping in EXTB, run on the real frame before the counter/menu is drawn.
+// -DFLIP (kernel hb2_cmflip): toggles the active slot e[1010].
+// Default (kernel hb2_cmclr): clears the 2x2 glyph mask of the active slot (e[1024 + v * 7424]) and records what
+// will be drawn: e[1000 + 2v] (1 counter, 2 panel), e[1001 + 2v] counter x origin, e[1012/1013 + 2v] panel box.
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+#ifndef OUT_W   // (TEST94) output size (4K default = today's code)
+#define OUT_W 3840
+#define OUT_H 2160
+#endif
+layout(std430, binding = 0) buffer CMK { uint e[]; } cmk;
+layout(std430, binding = 1) readonly buffer UI { uint w[]; } ui;
+#ifdef FLIP   // separate single-invocation pass, so the toggle cannot race with the clear
+void main() { if (gl_GlobalInvocationID.x == 0u && gl_GlobalInvocationID.y == 0u) cmk.e[1010] = (cmk.e[1010] & 1u) ^ 1u; }
+#else
+void main() {
+	uint v = cmk.e[1010] & 1u;
+	uint i = gl_GlobalInvocationID.y * 1024u + gl_GlobalInvocationID.x;
+	if (gl_GlobalInvocationID.x < 1024u && i < 7424u) cmk.e[1024u + v * 7424u + i] = 0u;
+	if (i == 0u) {
+		bool mn = ui.w[0] != 0u && ui.w[2] != 0u, ov = (ui.w[7] & 1u) != 0u && ui.w[0] == 0u && ui.w[5] == 0u;
+		bool cd = ov && ui.w[9] != 0u;   // HUD card: box in UI words 1 and 9 (x0 | y0 << 16, x1 | y1 << 16)
+		uint fl = mn || cd ? 2u : ov ? 1u : 0u;
+#if OUT_W == 3840
+		cmk.e[1000u + 2u * v] = fl; cmk.e[1001u + 2u * v] = ui.w[4];
+		// Panel box: the fixed side menu, or the HUD card
+		cmk.e[1012u + 2u * v] = mn ? (2570u | (340u << 16u)) : ui.w[1]; cmk.e[1013u + 2u * v] = mn ? (3770u | (1804u << 16u)) : ui.w[9];
+#else   // (TEST94) smaller output: the UI words are 4K pixels; EXT gets output pixels (origin and box, far corner rounded up)
+		cmk.e[1000u + 2u * v] = fl; cmk.e[1001u + 2u * v] = ui.w[4] * uint(OUT_W) / 3840u;
+		uint b0 = ui.w[1], b1 = ui.w[9];
+		b0 = ((b0 & 0xffffu) * uint(OUT_W) / 3840u) | (((b0 >> 16u) * uint(OUT_W) / 3840u) << 16u);
+		b1 = (((b1 & 0xffffu) * uint(OUT_W) + 3839u) / 3840u) | ((((b1 >> 16u) * uint(OUT_W) + 3839u) / 3840u) << 16u);
+		cmk.e[1012u + 2u * v] = mn ? (uint(2570 * OUT_W / 3840) | (uint(340 * OUT_W / 3840) << 16u)) : b0;
+		cmk.e[1013u + 2u * v] = mn ? (uint(3770 * OUT_W / 3840) | (uint(1804 * OUT_W / 3840) << 16u)) : b1;
+#endif
+	}
+}
+#endif

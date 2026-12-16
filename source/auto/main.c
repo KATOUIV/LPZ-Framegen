@@ -1,4 +1,4 @@
-/* Menoli auto - maestro residente da frame gen do jogo.
+/* Menoli auto - maestro residente da frame gen.
  * Fica rodando: dispara o boot3 (espera o jogo abrir e aplica heap + 3o buffer na abertura) e,
  * quando o 3o buffer estiver registrado, dispara o MihawkGen (ligado ate o jogo fechar).
  * Um elf so: o boot3 e o MihawkGen vao embutidos aqui (.incbin) e sao enviados da memoria ao carregador local
@@ -94,7 +94,7 @@ static uint32_t third_buffer_state(pid_t pid) {
   if (game_leaving(pid)) return 0;   /* (0008) */
   uint32_t st = 0; kernel_proc_copyout(pid, BASE + 0xE7C6F80, &st, 4); return st;
 }
-/* o desbloqueador (FPS Unlocker (leomars32012-cyber): FPS 30, resolucao, sombras, volumetricos, motion blur, correcoes) ja roda? */
+/* o desbloqueador (FPS Unlocker: FPS 30, resolucao, sombras, volumetricos, motion blur, correcoes) ja roda? */
 static int unlocker_running(void) {
   int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0}; size_t sz = 0; int found = 0;
   if (sysctl(mib, 4, NULL, &sz, NULL, 0)) return 0;
@@ -112,11 +112,12 @@ static int unlocker_running(void) {
 #include "../mihawk/web_menu.h"   /* (v1.2.1) http://<IP do PS5>:7979 com o jogo fechado: grava no config */
 /* (correcao 0001) a consulta de versao usa libSceHttp2/libSceSsl, e com elas o launcher nao iniciava no FW 11.60
  * (nem a 1a notificacao). Desligada por padrao: so entra compilando com -DLPZ_UPDATE_CHECK (e -lSceHttp2 -lSceSsl). */
+#include "../shared/lpz_logs.h"   /* (RC21d) /data/lpz/logs */
 #ifdef LPZ_UPDATE_CHECK
 #include "update_check.h"
 #endif   /* (v1.2.1) aviso de versao nova (so avisa) */
 static void web_before(void) {
-  settings_load(); g_has_lsfg = access("/data/lpz/lossless.pack", R_OK) == 0;
+  g_has_lsfg = access("/data/lpz/lossless.pack", R_OK) == 0; settings_load();   /* (RC21f) the pack first: settings_load may save */
   FILE *f = fopen("/data/lpz/id.txt", "r"); if (f) { if (fgets(g_player_id, sizeof g_player_id, f)) g_player_id[strcspn(g_player_id, "\r\n")] = 0; fclose(f); }
 }
 static void web_after(void) {
@@ -177,6 +178,29 @@ static void idle(int secs) {   /* espera atendendo a pagina */
     if (g_web_want && g_web < 0) web_open();
     if (g_web >= 0) web_poll(1000); else sleep(1); }
 }
+/* (49) BUILD NOVA SEM REINICIAR: o launcher fica residente com a frame gen embutida e nunca relia o arquivo; instalar com o
+ * jogo fechado nao trocava nada ate o PS5 reiniciar (12/12: a 48 instalada, todas as sessoes rodaram a 47). No comeco de cada
+ * ciclo (jogo fechado) compara tamanho+data do elf instalado com os do inicio; mudou: le o arquivo, fecha a pagina, solta o
+ * auto.pid e manda o elf novo ao carregador (9021); deu certo -> este launcher sai e o novo assume. Falhou -> segue o antigo. */
+#define SELF_ELF "/data/pldmgr/payloads/local/lpz-framegen/lpz_framegen.elf"
+static struct stat g_self0; static int g_self_ok;
+static void self_mark(void) { g_self_ok = stat(SELF_ELF, &g_self0) == 0; }
+static int g_self_skip;
+static int self_changed(void) { struct stat st; return !g_self_skip && g_self_ok && !stat(SELF_ELF, &st) && (st.st_size != g_self0.st_size || st.st_mtime != g_self0.st_mtime); }
+static void self_update(void) {
+  struct stat st; if (!g_self_ok || stat(SELF_ELF, &st) || (st.st_size == g_self0.st_size && st.st_mtime == g_self0.st_mtime)) return;
+  if (st.st_size < 4096 || st.st_size > 64 * 1024 * 1024) return;
+  sleep(2); struct stat s2; if (stat(SELF_ELF, &s2) || s2.st_size != st.st_size) return;   /* ainda sendo copiado */
+  unsigned char *b = malloc((size_t)st.st_size); FILE *e = b ? fopen(SELF_ELF, "rb") : NULL;
+  size_t n = e ? fread(b, 1, (size_t)st.st_size, e) : 0; if (e) fclose(e);
+  if (n != (size_t)st.st_size || memcmp(b, "\x7f" "ELF", 4)) { free(b); logf2("build nova no disco: leitura falhou, segue a atual"); return; }
+  char l[160]; snprintf(l, sizeof l, "build nova no disco (%ld bytes): relancando o launcher com ela", (long)st.st_size); logf2(l);
+  if (g_web >= 0) web_close();
+  remove("/data/lpz/auto.pid");
+  int r = launch(b, b + n); free(b);
+  if (r) { snprintf(l, sizeof l, "build nova: carregador recusou rc=%d, segue a atual", r); logf2(l); g_self0 = st; return; }
+  logf2("build nova: enviada, este launcher sai"); _exit(0);
+}
 int main(void) {
   mkdir("/data/lpz", 0777);
   /* (0002) antes de abrir o log: o auto.txt e do launcher que ja esta rodando */
@@ -191,9 +215,10 @@ int main(void) {
   g_log = fopen("/data/lpz/LPZ_LOG.txt", "a");   /* (0040) "a": o boot3 e a frame gen escrevem no mesmo arquivo; com "w" o launcher gravava por cima deles */
   if (g_log) { uint32_t fw = kernel_get_fw_version(); char id[16] = "-";
     FILE *fi = fopen("/data/lpz/id.txt", "r"); if (fi) { if (fgets(id, sizeof id, fi)) id[strcspn(id, "\r\n")] = 0; fclose(fi); }
-    setvbuf(g_log, NULL, _IONBF, 0);
+    setvbuf(g_log, NULL, _IONBF, 0); int lk = lpz_logs_link();
     fprintf(g_log, "===== LPZ Framegen " LPZ_VERSION " | fw %x.%02x | ID %s | launcher, boot3 e frame gen neste arquivo =====\n",
-            (fw >> 24) & 0xff, (fw >> 16) & 0xff, id); }
+            (fw >> 24) & 0xff, (fw >> 16) & 0xff, id);
+    if (lk != 1) fprintf(g_log, "logs: %s\n", lk == 2 ? "link simbolico" : "sem link em /data/lpz/logs"); }
   logf2("lpz framegen auto: residente");
   logf2("passo 1: limpeza de atualizacao");
   upgrade_clean();
@@ -213,15 +238,14 @@ int main(void) {
   update_check_start();
 #endif
   lpz_power_open(NULL); logf2(g_pw_open == 3 ? "repouso: flags do sistema abertas (0070)" : "repouso: flags do sistema nao abriram, segue como antes (0070)"); lpz_rest_trace_start();   /* (0070) */
+  self_mark();
   logf2("passo 7: entrando no ciclo do jogo");
   remove("/data/lpz/boot3_quieto");   /* (0035) a 1a espera avisa ("ready"); as seguintes nao */
   pid_t last_pid = -1;   /* (0058) o jogo do ciclo anterior */
   for (int ciclo = 1; ; ciclo++) {
     char line[200];
-    /* (0036) o log nao cresce para sempre: passou de 2 MB, vira LPZ_LOG_prev.txt (nada mais esta escrevendo agora) */
-    if (g_log && ftell(g_log) > 2 * 1024 * 1024) { fclose(g_log); remove("/data/lpz/LPZ_LOG_prev.txt");
-      rename("/data/lpz/LPZ_LOG.txt", "/data/lpz/LPZ_LOG_prev.txt"); g_log = fopen("/data/lpz/LPZ_LOG.txt", "a");   /* (0040) "a": o boot3 e a frame gen escrevem no mesmo arquivo; com "w" o launcher gravava por cima deles */
-      if (g_log) setvbuf(g_log, NULL, _IONBF, 0); logf2("log anterior passou de 2 MB: agora em LPZ_LOG_prev.txt"); }
+    /* (RC21d) passou de 3 MB: corta no proprio arquivo (comeco + ultimo 1 MB); a sessao anterior nunca e empurrada para fora */
+    lpz_log_trim();
     /* 1. sem jogo: dispara o boot3 (ele espera o jogo para sempre) */
     if (ciclo == 1) while (find_game() > 0) idle(2);   /* (se ligou com o jogo aberto, espera ele fechar) */
     else {   /* (0035) o jogo acabou de fechar: o sistema ainda esta desmontando ele. Nada de payload novo nem notificacao
@@ -235,6 +259,7 @@ int main(void) {
       for (int quiet = 0; quiet < 50; ) { pid_t g = find_game(); if (g > 0 && g != last_pid && !game_leaving(g)) break;
         quiet = g > 0 ? 0 : quiet + 1; usleep(100000); }
     }
+    g_self_skip = 0; self_update();   /* (49) jogo fechado: build nova instalada? */
     { FILE *q = fopen("/data/lpz/boot3_quieto", "w"); if (q) fclose(q); }   /* (0042) boot3 sempre calado no "pronto": o aviso e o do launcher */
     remove("/data/lpz/boot3_avisou");                                       /* (0042) marca de falha ja avisada: vale so para este ciclo */
     int r = launch_retry(elf_boot3, elf_boot3_end, 10, -1);   /* (0058) */
@@ -247,6 +272,13 @@ int main(void) {
      * dispara de novo, logo depois de ele sair (601 s), ate o jogo abrir */
     { time_t t0 = time(NULL);
       for (;;) { pid = find_game(); if (pid > 0) break; idle(1);
+        if (self_changed()) {   /* (49) build nova instalada com o boot3 ja esperando: pede para ele sair (ate 3 s) e relanca */
+          { struct stat s1, s2; if (stat(SELF_ELF, &s1)) continue; sleep(3);   /* (51e) ainda sendo copiada pelo FTP: espera ficar parada antes de mandar o boot3 sair */
+            if (stat(SELF_ELF, &s2) || s1.st_size != s2.st_size || s1.st_mtime != s2.st_mtime) continue; }
+          FILE *q = fopen("/data/lpz/boot3_parar", "w"); if (q) fclose(q);
+          for (int w = 0; w < 100 && !access("/data/lpz/boot3_parar", F_OK); w++) usleep(100000);   /* (51) ate 10 s */
+          if (access("/data/lpz/boot3_parar", F_OK) || find_game() <= 0) { if (!access("/data/lpz/boot3_parar", F_OK)) { remove("/data/lpz/boot3_parar"); logf2("build nova: o boot3 antigo nao respondeu (sem a chave), relanca assim mesmo"); } self_update(); g_self_skip = 1; }
+        }
         if (!lpz_power_ok()) { t0 = time(NULL); continue; }   /* (0070) nao dispara o boot3 no repouso; conta de novo ao acordar */
         if (time(NULL) - t0 >= 601) { FILE *q = fopen("/data/lpz/boot3_quieto", "w"); if (q) fclose(q);   /* (0035) sem notificacao */
           r = launch(elf_boot3, elf_boot3_end); t0 = time(NULL);

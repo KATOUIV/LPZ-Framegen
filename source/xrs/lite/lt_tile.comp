@@ -1,0 +1,27 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "lt_common.glsl"
+// XRS Lite D1 (bench lt_tile): 8x8 blocks of the Q grid (120x68): is there a car? mean car vector and top. Jump-flooding seed.
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D mvt;
+layout(binding = 1) uniform texture2D ct;          // camera vector in Q (rg16f, lt_cq)
+layout(binding = 2, rgba16f) uniform writeonly image2D tl;   // (vx, vy, top, has)
+layout(binding = 3, rg16f) uniform writeonly image2D sd;     // seed: coordinate of the nearest block with a car
+layout(std430, binding = 4) readonly buffer EXTB { uint e[]; } ext;
+layout(std430, binding = 5) readonly buffer UIB { uint w[]; } ui;
+void main() {
+	ivec2 t = ivec2(gl_GlobalInvocationID.xy); if (t.x >= 120 || t.y >= 68) return;
+	LT_GATE(ui);
+	vec2 RS = LT_RS(ext); float MV2Q = LT_MV2Q;
+	vec2 sv = vec2(0); float n = 0.0, topo = 1e4;
+	for (int j = 0; j < 16; j++) { ivec2 q = t * 8 + ivec2(j % 4, j / 4) * 2; if (q.y >= QS.y) continue;
+		ivec2 p = ivec2((vec2(q) + 0.5) * RS / vec2(QS)); vec2 v = texelFetch(mvt, p, 0).xy * MV2Q, c = texelFetch(ct, q, 0).xy;
+		if (length(v - c) > 2.0) { sv += v; n += 1.0; topo = min(topo, float(q.y)); } }
+	bool tem = n >= 3.0, base = tem;
+	if (tem) for (int j = 0; j < 4; j++) { ivec2 q = ivec2(t.x * 8 + j * 2 + 1, min(t.y * 8 + 11, QS.y - 1));   // car right below? then this is not the base
+		ivec2 p = ivec2((vec2(q) + 0.5) * RS / vec2(QS)); if (length(texelFetch(mvt, p, 0).xy * MV2Q - texelFetch(ct, q, 0).xy) > 2.0) base = false; }
+	imageStore(tl, t, vec4(tem ? sv / n : vec2(0), topo, tem ? 1.0 : 0.0));
+	imageStore(sd, t, base ? vec4(vec2(t), 0, 0) : vec4(-1.0));
+}

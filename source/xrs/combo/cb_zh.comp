@@ -1,0 +1,17 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// LPZ 2.x COMBO (TEST78) - semente do carro proprio: histograma do Z (log2, 1/64 de oitava) dos pixels par0 (parado na tela onde a
+// camera diz que anda) na janela de baixo do meio (y >= 45%, x 30-70% de Q). O cb_zm tira a mediana e zera o histograma.
+// Ref.: combo_spec2.py (regra a). Grade: 48 x 38 grupos de 8x8 a partir de (288, 243).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D tVC;
+layout(binding = 1) uniform texture2D tZ;
+layout(std430, binding = 2) buffer ZB { uint h[1024]; uint cnt; uint zmed; uint nseed; } zb;
+void main() {
+	ivec2 p = ivec2(288, 243) + ivec2(gl_GlobalInvocationID.xy); if (p.x >= 672 || p.y >= 540) return;
+	vec4 vc = texelFetch(tVC, p, 0);
+	if (!(length(vc.xy) < 1.5 && length(vc.xy - vc.zw) > 2.0)) return;
+	float Z = texelFetch(tZ, p, 0).r;
+	int b = Z > 0.0 ? clamp(int(floor((log2(Z) + 16.0) * 64.0)), 0, 1023) : 0;
+	atomicAdd(zb.h[b], 1u); atomicAdd(zb.cnt, 1u);
+}

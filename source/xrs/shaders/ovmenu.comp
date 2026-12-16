@@ -1,0 +1,27 @@
+// Blends the side menu panel over the frame. The panel is a premultiplied RGBA8 image (1200x1464) uploaded by
+// the injector. UI word 0 = menu visible, word 2 = image ready, word 3 = HDR output.
+// Inputs: UI buffer, panel pixels. Output: target frame (4K, in place).
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rgba8) uniform image2D target;
+layout(std430, binding = 1) readonly buffer UI { uint w[]; } ui;
+layout(std430, binding = 2) readonly buffer OV { uint px[]; } ov;
+
+const int OW = 1200, OH = 1464;   // panel size
+const int X0 = 2570, Y0 = 340;   // panel origin on the 4K frame
+
+void main() {
+	if (ui.w[0] == 0u || ui.w[2] == 0u) return;
+	ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+	if (q.x >= OW || q.y >= OH) return;
+	uint v = ov.px[q.y * OW + q.x];
+	uint ia = v >> 24;
+	if (ia == 0u) return;
+	vec4 s = vec4(float(v & 255u), float((v >> 8) & 255u), float((v >> 16) & 255u), float(ia)) / 255.0;
+	ivec2 p = ivec2(X0, Y0) + q;
+	vec3 d = imageLoad(target, p).rgb;
+	if (ui.w[3] != 0u) s.rgb *= 0.58;   // HDR (PQ): scaled down so white is not peak brightness
+	imageStore(target, p, vec4(s.rgb + d * (1.0 - s.a), 1.0));
+}

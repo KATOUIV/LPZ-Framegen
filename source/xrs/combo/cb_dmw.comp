@@ -1,0 +1,14 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// LPZ 2.x COMBO - poe o peso w da mascara (r8, Q = 960x540) no canal z do DM do gdec (rgba16f 960x540: xy = vetor do bloco, zw = 0).
+// Roda no meio depois do gdec/decb e antes do vg_sync_gmont, que le DM bilinear: o z vira o w subido bilinear para o 4K.
+// So existe no pipe do combo; sem combo o DM fica como o gdec deixou (z = 0) e o gmont nao olha o z.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(push_constant) uniform Params { int EW, EH; } pc;
+layout(binding = 0) uniform texture2D tW;
+layout(binding = 1, rgba16f) uniform restrict image2D dm;
+void main() {
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy); if (p.x >= 960 || p.y >= 540) return;
+	vec4 m = imageLoad(dm, p);
+	imageStore(dm, p, vec4(m.xy, texelFetch(tW, p, 0).r, 0.0));
+}

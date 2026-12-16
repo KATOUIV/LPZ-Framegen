@@ -1,0 +1,77 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "lt_common.glsl"
+// XRS Lite C (bench lt_comp): the only 4K pass of the Lite, writes the generated frame. 1 bilinear read of the Q field
+// (on a depth edge: the nearest one's vector and weight), N at p + v/2 and N+1 at p - v/2 with the side weight, times the
+// light gain; motion blur inside (EXT[43] = tune "desfoque": +3 reads per side along the vector for what moves on its own,
+// step 0.03 * desfoque * v, at most 1.5 * desfoque px); game HUD = N+1 where the HUD map marks it and the HUD layer has alpha.
+// Same as vg_sync_gmont: XRS Sync gate, "ftela" off switch, static/unreliable vectors -> N+1, LPZ card/menu/minimap -> N+1;
+// a sample that falls on the LPZ counter/menu drawn on N (or N+1) takes the other frame (no copy of the counter).
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler samp;
+layout(binding = 1) uniform texture2D nt;    // N
+layout(binding = 2) uniform texture2D n1t;   // N+1
+layout(binding = 3) uniform texture2D hudt;  // game HUD layer (of N+1)
+layout(binding = 4) uniform texture2D dmt;   // lt_fill: (v Q px, N+1 weight, gain)
+layout(binding = 5, rgba8) uniform writeonly image2D outi;   // generated frame
+layout(binding = 6) uniform texture2D zmt;   // middle depth (r32f, sign = blur mark)
+layout(binding = 7) uniform texture2D hmt;   // lt_hm 240x135: r game HUD, g LPZ box/menu/minimap
+layout(std430, binding = 8) readonly buffer EXTB { uint e[]; } ext;
+layout(std430, binding = 9) readonly buffer UIB { uint w[]; } ui;
+bool lpz_cnt(ivec2 o) {   // LPZ card box + 8 px (as vg_sync_gmont)
+	for (uint v = 0u; v < 2u; v++) { uint b1 = ext.e[1013u + 2u * v]; if (b1 == 0u || (ext.e[1000u + 2u * v] & 2u) == 0u) continue; uint b0 = ext.e[1012u + 2u * v];
+		if (o.x >= int(b0 & 0xffffu) - 8 && o.y >= int(b0 >> 16u) - 8 && o.x < int(b1 & 0xffffu) + 8 && o.y < int(b1 >> 16u) + 8) return true; }
+	return false; }
+bool pv_mk(uint v, ivec2 o) {   // LPZ drawing on a real frame (vaga v): box (bit 1) or the counter letters mask (bit 0) - same as vg_sync_gmont
+	uint fl = ext.e[1000u + 2u * v];
+	if (fl == 0u) return false;
+	if ((fl & 2u) != 0u) { uint a = ext.e[1012u + 2u * v], c = ext.e[1013u + 2u * v]; return o.x >= int(a & 0xffffu) && o.y >= int(a >> 16u) && o.x < int(c & 0xffffu) && o.y < int(c >> 16u); }
+	ivec2 q = o - ivec2(int(ext.e[1001u + 2u * v]), 0);
+	if (q.x < 0 || q.y < 0 || q.x >= 1024 || q.y >= 928) return false;
+	uint i = uint((q.y >> 1) * 512 + (q.x >> 1));
+	return ((ext.e[1024u + v * 7424u + (i >> 5u)] >> (i & 31u)) & 1u) != 0u;
+}
+void main() {
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy); if (p.x >= 3840 || p.y >= 2160) return;
+	LT_GATE(ui);
+	bool tn = ext.e[40] == 0x4C505A31u;
+	if (tn && uintBitsToFloat(ext.e[21]) >= 0.5) return;   // "ftela": generated frame off (as vg_sync_gmont)
+	vec2 uv = (vec2(p) + 0.5) / vec2(3840.0, 2160.0);
+	int RW = max(int(ext.e[0]), 1), RH = max(int(ext.e[1]), 1);
+	bool still = ext.e[2] < uint(RW * RH) / 4000u || ext.e[6] * 200u > uint(max(RW / 4, 1) * max(RH / 4, 1))
+	           || ext.e[31] == 0x50414E31u;   // as vg_sync_gmont: N+1; pause map pan (vg_sync_pan): N+1 (the Lite has no map path)
+	vec4 hm = textureLod(sampler2D(hmt, samp), uv, 0.0);
+	if (still || (hm.g > 0.0 && (lpz_cnt(p) || (ui.w[0] != 0u && ui.w[2] != 0u && p.x >= 2570 && p.x < 2570 + 1200 && p.y >= 340 && p.y < 340 + 1464) ||
+	                             (ext.e[27] == 0x4D4D4150u && p.x >= 84 && p.x < 648 && p.y >= 1772 && p.y < 2078)))) {
+		imageStore(outi, p, vec4(texelFetch(n1t, p, 0).rgb, 1.0)); return; }
+	vec4 d = textureLod(sampler2D(dmt, samp), uv, 0.0);
+	vec4 zs = textureGather(sampler2D(zmt, samp), uv, 0); vec4 zw = abs(zs); bool mexe = any(lessThan(zs, vec4(0.0)));          // depth of the 4 neighbours (x: 0,1  y: 1,1  z: 1,0  w: 0,0)
+	float zmx = max(max(zw.x, zw.y), max(zw.z, zw.w)), zmn = min(min(zw.x, zw.y), min(zw.z, zw.w));
+	if (zmx > zmn * 1.1 + 1e-4) {                                   // object edge: the nearest one's vector and weight, no blend
+		ivec2 b = ivec2(floor(uv * vec2(960.0, 540.0) - 0.5)); ivec2 off = zw.x == zmx ? ivec2(0, 1) : zw.y == zmx ? ivec2(1, 1) : zw.z == zmx ? ivec2(1, 0) : ivec2(0, 0);
+		d = texelFetch(dmt, clamp(b + off, ivec2(0), ivec2(959, 539)), 0); }
+	vec2 o = d.xy * 4.0 / vec2(3840.0, 2160.0);
+	if (((ext.e[1000] | ext.e[1002]) & 3u) != 0u) {   // LPZ counter/menu drawn on the real frames: a sample on it takes the other frame
+		uint sc = ext.e[1010] & 1u;   // vaga of N+1 (the other one is N's)
+		bool ha = pv_mk(sc ^ 1u, ivec2(floor((uv + 0.5 * o) * vec2(3840.0, 2160.0)))), hb = pv_mk(sc, ivec2(floor((uv - 0.5 * o) * vec2(3840.0, 2160.0))));
+		if (ha && hb) { imageStore(outi, p, vec4(texelFetch(n1t, p, 0).rgb, 1.0)); return; }
+		if (ha) d.z = 1.0; else if (hb) d.z = 0.0;
+	}
+	vec3 a = textureLod(sampler2D(nt, samp), uv + 0.5 * o, 0.0).rgb, b = textureLod(sampler2D(n1t, samp), uv - 0.5 * o, 0.0).rgb;
+	float gw = d.w;
+#ifdef LT_DESF
+	float DESF = tn ? uintBitsToFloat(ext.e[43]) : 0.0;
+#else
+	const float DESF = 0.0;   // (TEST86-LITE) sem desfoque no Lite nesta etapa (pedido: blur e opcoes fora); -DLT_DESF volta o da TEST85
+#endif
+	if (mexe && DESF > 0.0) {   // motion blur (the vg_sync_mbl strength "desfoque"): +3 reads of each frame along the vector
+		vec2 st = o * (0.03 * DESF); float sl = length(st * vec2(3840.0, 2160.0)); if (sl > 1.5 * DESF) st *= 1.5 * DESF / sl;   // step at most 1.5 * desfoque px
+		for (int k = 1; k <= 3; k++) { float s = float(k) - 2.0;
+			a += textureLod(sampler2D(nt, samp), uv + 0.5 * o + st * s, 0.0).rgb; b += textureLod(sampler2D(n1t, samp), uv - 0.5 * o + st * s, 0.0).rgb; }
+		a *= 0.25; b *= 0.25; }
+	vec3 g = mix(a, b, d.z) * gw;
+	if (hm.r > 0.0) { float h = texelFetch(hudt, p, 0).a; if (h > 0.03) g = texelFetch(n1t, p, 0).rgb; }
+	imageStore(outi, p, vec4(g, 1.0));
+}

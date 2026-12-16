@@ -1,0 +1,87 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// (LPZ 2.x, de fg_viagem/fluxo/glsl/cb_a.comp, Viagens 13/12) COMBO "Lossless na tela, XRS onde melhor se sai" - PASSE A, por pixel em Q = 1/4 do 4K (960x540 no 4K).
+// Saida M0 rgba16f: r = personagem (bruta), g = carro proprio (bruto: parado na tela onde a camera diz que anda, com Z perto do zmed),
+// b = max|N - N1| em 0..255 (inteiro), a = fantasma bruto + 2 x (|V - C| > 2) (o Lossless nao bate com nenhum real alinhado [e o XRS bate, se BATE_G]).
+// Referencia: fg_viagem/fluxo/combo_spec.py (peso, passe A).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler smp;            // bilinear, clamp na borda
+layout(binding = 1) uniform texture2D tN;           // real N (Q, rgb 0..1)
+layout(binding = 2) uniform texture2D tN1;          // real N+1 (Q)
+layout(binding = 3) uniform texture2D tL;           // gerado do Lossless (Q)
+layout(binding = 4) uniform texture2D tVC;          // xy = vetor do jogo, zw = vetor so da camera (px de Q; o ponto estava no N em p + V)
+layout(binding = 5) uniform texture2D tZ;           // profundidade (maior = mais perto)
+layout(binding = 6) uniform texture2D tFg;          // gamma[-1].out do Lossless (480x270 rgba16f: f0 = xy, f1 = zw, px da resolucao do fluxo)
+layout(binding = 7, rgba16f) uniform writeonly image2D oM;
+layout(std430, binding = 8) readonly buffer ZB { uint h[1024]; uint cnt; uint zmed; uint nseed; } zb;   // (TEST78) zmed do cb_zm
+layout(std430, binding = 9) readonly buffer EXTB { uint e[]; } ext;   // (TEST80) e[106] bit 0: personagem parada (regra em pe com Z > .012)
+layout(binding = 10) uniform texture2D tHold;       // (RC11) character hold of the previous frame (cb_f1, r8: frames left / 255)
+// (RC9) player box (key prota): EXT[218] = x0 | y0 << 16, EXT[219] = x1 | y1 << 16 (output px), EXT[220] = tag 'PROT' (written by
+// the injector from the rigid detector's boxes, with a margin). Inside it every lens keeps the base XRS output.
+bool pbox(vec2 p) { return ext.e[220] == 0x50524F54u && p.x >= float(ext.e[218] & 0xffffu) && p.y >= float(ext.e[218] >> 16u) && p.x < float(ext.e[219] & 0xffffu) && p.y < float(ext.e[219] >> 16u); }
+#ifndef FS
+#define FS 0.5                                      // px do fluxo (1920) -> px de Q (960): fluxo a 50% (o elf recusa outro pacote)
+#endif
+const ivec2 Q = ivec2(960, 540);
+const float TOL = 0.045;
+// F de Q = bilinear do gamma[-1] em Q (= cv2.resize INTER_LINEAR, centros de meio pixel, borda clamp) x FS, f0 - f1
+// bilinear feito a mao (pesos exatos 1/4 e 3/4 em fp32, igual em qualquer GPU): x = q/2 - 1/4
+vec2 FG(ivec2 t) { vec4 g = texelFetch(tFg, clamp(t, ivec2(0), textureSize(tFg, 0) - 1), 0); return g.xy - g.zw; }
+#ifdef LITE_F   // (TEST86-LITE) mascara do combo com o XRS Lite no lugar do Lossless: sem fluxo do Lossless, F = vetor so da camera (VC.zw;
+                // e o vetor que o Lite usa na desocluscao). Os 4 reais alinhados viram: jogo (V) e camera (C).
+vec2 FQ(ivec2 q) { return texelFetch(tVC, clamp(q, ivec2(0), Q - 1), 0).zw; }
+#else
+vec2 FQ(ivec2 q) {
+	ivec2 i = q >> 1, o = ivec2(q.x & 1, q.y & 1) * 2 - 1;     // vizinho: par -> anterior, impar -> seguinte
+	vec2 a = mix(FG(i), FG(i + ivec2(o.x, 0)), 0.25), b = mix(FG(i + ivec2(0, o.y)), FG(i + o), 0.25);
+	return mix(a, b, 0.25) * FS; }
+#endif
+vec3 at(texture2D t, vec2 p) { return textureLod(sampler2D(t, smp), (p + 0.5) / vec2(Q), 0.0).rgb; }
+void main() {
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy); if (any(greaterThanEqual(p, Q))) return;
+	vec4 vc = texelFetch(tVC, p, 0); vec2 V = vc.xy, C = vc.zw;
+	float Z = texelFetch(tZ, p, 0).r, Zb = texelFetch(tZ, ivec2(p.x, min(p.y + 16, Q.y - 1)), 0).r;
+	float dVC = length(V - C);
+	// (TEST80) parada com a camera parada a personagem tem Z ~.015 (console, cb1): em pe = Z > .012, o Z 16 px abaixo quase igual (<= 3%;
+	// o chao perto sobe 4,5-10% em 16 px) e so onde existe o Z abaixo (na faixa de baixo ele era a borda repetida). Ref.: combo_spec3.py.
+	bool st = (ext.e[106] & 1u) != 0u;
+	// (RC11) hysteresis (EXT[106] bit 2, tune cbhist): where the character was held last frame the standing test is a bit looser
+	// (Z .012 -> .009, 3% -> 4%), so a head/shoulder near the threshold (Z ~ .015 standing still) does not flip on and off per frame
+	bool hy = (ext.e[106] & 4u) != 0u && texelFetch(tHold, p, 0).r > 0.5 / 255.0;
+	float zt = hy ? 0.009 : 0.012, zr = hy ? 1.04 : 1.03, zt2 = hy ? 0.015 : 0.02;
+	float pe0 = ((Z > zt && dVC > 2.0) || (st ? (Z > zt && Zb <= Z * zr && p.y + 16 < Q.y) : (Z > zt2 && Zb <= Z * 1.07))) ? 1.0 : 0.0;
+	float zm = uintBitsToFloat(zb.zmed);              // (TEST78) carro proprio so perto da profundidade da semente (combo_spec2 a)
+	float par0 = (length(V) < 1.5 && dVC > 2.0 && zm > 0.0 && Z > zm * 0.6 && Z < zm * 1.6) ? 1.0 : 0.0;
+	// (RC9) combo_m (EXT[221], tag 0xC0 in bits 24..31; no tag = the old mask) without bit 32: own car = BODY only. The ground and the
+	// car's shadow are still on screen with the car and at its depth (+-60%), so they were "own car" -> XRS on the shadow. The body is
+	// a vertical surface: the depth 16 px below is not nearer (the ground plane rises 4.5-10% in 16 px, combo_spec3).
+	{ uint cm = ext.e[221]; if ((cm >> 24) == 0xC0u && (cm & 32u) == 0u && !(Zb <= Z * 1.03)) par0 = 0.0; }
+	float mov = dVC > 2.0 ? 2.0 : 0.0;                // (TEST78) anda diferente da camera: o fantasma nao vale ali (combo_spec2 b)
+	vec3 n = texelFetch(tN, p, 0).rgb, n1 = texelFetch(tN1, p, 0).rgb; vec3 dd = abs(n - n1);
+	float d255 = round(max(dd.r, max(dd.g, dd.b)) * 255.0);
+	// 4 reais alinhados ao meio, min/max 3x3 (cada vizinho com o proprio vetor): N1 em -V/2, N em +V/2, N em +F/2, N1 em -F/2
+	vec3 lo[4], hi[4];
+	for (int i = 0; i < 4; i++) { lo[i] = vec3(1e9); hi[i] = vec3(-1e9); }
+	for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
+		ivec2 q = clamp(p + ivec2(dx, dy), ivec2(0), Q - 1); vec2 qf = vec2(q);
+		vec2 v = texelFetch(tVC, q, 0).xy, f = FQ(q);
+		vec3 w0 = at(tN1, qf - 0.5 * v), w1 = at(tN, qf + 0.5 * v), w2 = at(tN, qf + 0.5 * f), w3 = at(tN1, qf - 0.5 * f);
+		lo[0] = min(lo[0], w0); hi[0] = max(hi[0], w0); lo[1] = min(lo[1], w1); hi[1] = max(hi[1], w1);
+		lo[2] = min(lo[2], w2); hi[2] = max(hi[2], w2); lo[3] = min(lo[3], w3); hi[3] = max(hi[3], w3);
+	}
+	vec3 L = texelFetch(tL, p, 0).rgb; bool bL = false;
+	for (int i = 0; i < 4; i++) bL = bL || (all(greaterThanEqual(L, lo[i] - TOL)) && all(lessThanEqual(L, hi[i] + TOL)));
+	bool bG = true;
+	bool fa = !bL && bG;
+#ifdef DF
+	// IMAGEM DUPLA: o Lossless discorda dele mesmo - media 5x5 de max|N(q + F/2) - N1(q - F/2)| > DF (vidro/cabine com fluxo errado)
+	float sd = 0.0;
+	for (int dy = -2; dy <= 2; dy++) for (int dx = -2; dx <= 2; dx++) {
+		ivec2 q = clamp(p + ivec2(dx, dy), ivec2(0), Q - 1); vec2 qf = vec2(q), f = FQ(q);
+		vec3 e = abs(at(tN, qf + 0.5 * f) - at(tN1, qf - 0.5 * f)); sd += max(e.r, max(e.g, e.b));
+	}
+	fa = fa || (sd / 25.0 > DF);
+#endif
+	if (pbox(4.0 * vec2(p) + 2.0)) pe0 = 1.0;   // (RC9) player box: the combo keeps XRS there (no Lossless on the player)
+	imageStore(oM, p, vec4(pe0, par0, d255, (fa ? 1.0 : 0.0) + mov));   // a = fantasma + 2 x anda
+}

@@ -1,0 +1,27 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "lt_common.glsl"
+// XRS Lite B1 (bench lt_vec): the sample that won the atomic writes its vector, at the middle (VM) and at N (VN, for the
+// "what is there is not me" test). Same samples as lt_splat.
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D mvt;
+layout(binding = 1) uniform texture2D dpt;
+layout(std430, binding = 2) readonly buffer ZB { uint z[]; } zb;
+layout(binding = 3, rg16f) uniform writeonly image2D vm;
+layout(binding = 4, rg16f) uniform writeonly image2D vni;
+layout(std430, binding = 5) readonly buffer EXTB { uint e[]; } ext;
+layout(std430, binding = 6) readonly buffer UIB { uint w[]; } ui;
+void main() {
+	int ST = max(textureSize(mvt, 0).x / 1152, 1); ivec2 RG = ivec2(LT_RS(ext)) / ST;
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy); if (p.x >= RG.x || p.y >= RG.y) return;
+	LT_GATE(ui);
+	vec2 v = texelFetch(mvt, p * ST, 0).xy * LT_MV2Q; uint zv = floatBitsToUint(max(texelFetch(dpt, p * ST, 0).x, 0.0)) | 1u;
+	vec2 q0 = (vec2(p) + 0.5) * vec2(QS) / vec2(RG) - 0.5;
+	for (int s = 0; s < 2; s++) { ivec2 b = ivec2(floor(q0 + (s == 0 ? 0.5 : 1.0) * v));
+		for (int j = 0; j < 4; j++) { ivec2 q = b + ivec2(j & 1, j >> 1);
+			if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, QS))) continue;
+			int i = q.y * QS.x + q.x;
+			if (s == 0) { if (zb.z[i] == zv) imageStore(vm, q, vec4(v, 0, 0)); } else { if (zb.z[NQP + i] == zv) imageStore(vni, q, vec4(v, 0, 0)); } } }
+}

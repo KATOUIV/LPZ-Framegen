@@ -1,0 +1,24 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "lt_common.glsl"
+// (TEST86-LITE) = cb_dmw do combo (w no DM.z, que o vg_sync_gmont le bilinear e mistura: mix(Lite, XRS, w)) + o que o XRS sempre monta
+// (lt_xforce: w = 1). Depois do gdec/decb: zera os bits dos blocos (lt_tm) e liga EXT[103] = 1.0 so para o gmont deste quadro (o lt_rst
+// desliga depois dele: a lista sem o Lite nunca ve 103 = 1).
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D wt;
+layout(binding = 1, rgba16f) uniform restrict image2D dm;
+layout(std430, binding = 2) buffer EXTB { uint e[]; } ext;
+layout(std430, binding = 3) readonly buffer UIB { uint w[]; } ui;
+#include "lt_xmask.glsl"
+void main() {
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	LT_GATE(ui);
+	if (gl_WorkGroupID.x == 0u && gl_WorkGroupID.y == 0u) {
+		for (uint j = gl_LocalInvocationIndex; j < 256u; j += 64u) ext.e[640u + j] = 0u;
+		if (gl_LocalInvocationIndex == 0u) ext.e[103] = floatBitsToUint(1.0); }
+	if (p.x >= QS.x || p.y >= QS.y) return;
+	vec4 m = imageLoad(dm, p);
+	imageStore(dm, p, vec4(m.xy, lt_xforce(p) ? 1.0 : texelFetch(wt, p, 0).r, 0.0));
+}

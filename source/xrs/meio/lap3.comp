@@ -1,0 +1,183 @@
+// (RC25 meio_leve 2) lap3 = lap2 (final/lap2.comp: the screen-fixed shadow light + sombra2 B) with one thread per 4x4 BLOCK, as
+// vg_sync_lap: no shared memory, no barrier, 8x8 groups over 960x540 blocks; only the blocks that change something run the 16-pixel loop.
+// Same arithmetic; the wide light at the block is read once, the second source only when the first did not already give 0.
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../shaders/common.glsl"
+layout(binding = 0) uniform sampler samp;
+layout(binding = 1) uniform texture2D wpt;   // weight, 240x135
+layout(binding = 2) uniform texture2D rl8;   // robust light 480x270 (r = N, g = N+1, b = generated)
+layout(binding = 3) uniform texture2D uit;   // game HUD layer
+layout(std430, binding = 4) readonly buffer EXTB { uint e[]; } ext;
+bool lpz_cnt(ivec2 o) {   // LPZ overlay card box (EXT[1012..1015]), with an 8 px margin: these pixels keep the real frame
+	for (uint v = 0u; v < 2u; v++) { uint b1 = ext.e[1013u + 2u * v]; if (b1 == 0u || (ext.e[1000u + 2u * v] & 2u) == 0u) continue; uint b0 = ext.e[1012u + 2u * v];
+		if (o.x >= int(b0 & 0xffffu) - PXI(8) && o.y >= int(b0 >> 16u) - PXI(8) && o.x < int(b1 & 0xffffu) + PXI(8) && o.y < int(b1 >> 16u) + PXI(8)) return true; }
+	return false; }
+layout(std430, binding = 5) readonly buffer UIB { uint w[]; } ui;
+layout(binding = 6, rgba8) uniform image2D gen;   // generated frame (read and written)
+layout(binding = 7) uniform texture2D rmn;   // full shadow level around (480x270)
+layout(binding = 8) uniform texture2D prevt;   // previous frame (N)
+layout(binding = 9) uniform texture2D curt;   // current frame (N+1)
+layout(binding = 10) uniform texture2D dpt;   // depth of N+1
+layout(binding = 11) uniform texture2D dmt;   // block vector from vg_sync_gdec (960x540, 4K pixels)
+layout(binding = 12) uniform texture2D pdht;   // depth of N at half resolution
+// Wide light at q (4K pixels): 5 bilinear taps of the robust light.
+vec3 LW(vec2 q) { vec2 uv = q / vec2(OUT_W, OUT_H), t = 1.0 / vec2(OQ8W, OQ8H);
+	return 0.2 * (textureLod(sampler2D(rl8, samp), uv, 0.0).rgb + textureLod(sampler2D(rl8, samp), uv + vec2(t.x, 0.0), 0.0).rgb + textureLod(sampler2D(rl8, samp), uv - vec2(t.x, 0.0), 0.0).rgb
+		+ textureLod(sampler2D(rl8, samp), uv + vec2(0.0, t.y), 0.0).rgb + textureLod(sampler2D(rl8, samp), uv - vec2(0.0, t.y), 0.0).rgb); }
+const vec2 OS = vec2(OUT_W, OUT_H);
+// (RC20) Adaptive load fade (EXT 35 dir, EXT 34 start; as lwa2/mbl2): 1.0 exactly outside it; the shadow light fades out before the cut
+float lpz_cg() { uint d = ext.e[35]; if (d == 0u) return 1.0; float x = clamp(float(ui.w[402] - ext.e[34]) * (1.0 / 49912000.0), 0.0, 1.0); return d == 1u ? 1.0 - x : x; }
+void main() {
+	if ((ui.w[11] & 1u) != 0u) return;   // light mode: shadow passes off (uniform)
+	if (ui.w[408] == 0u || ui.w[407] != 4u) return;   // (uniform)
+	if (ext.e[39] == 0x43475031u) return;   // (RC20) Adaptive load paused
+	ivec2 ob = 4 * ivec2(gl_GlobalInvocationID.xy);
+	if (ob.x >= OUT_W + min(pc.EW, 0) || ob.y >= OUT_H) return;
+	int RW = max(int(ext.e[0]), 1), RH = max(int(ext.e[1]), 1);
+	if (ext.e[2] < uint(RW * RH) / 4000u || ext.e[6] * 200u > uint(max(RW / 4, 1) * max(RH / 4, 1))) return;   // static scene or unreliable vectors
+	// Block weight: maximum over the weight texels touched by the bilinear reads of its 16 pixels.
+	ivec2 t0 = ivec2(floor((vec2(ob) + 0.5) / 16.0 - 0.5)), t1 = ivec2(floor((vec2(ob) + 3.5) / 16.0 - 0.5)) + 1;
+	float wm = 0.0, am = 0.0;
+	for (int ty = t0.y; ty <= t1.y; ty++) for (int tx = t0.x; tx <= t1.x; tx++) { vec4 tw = texelFetch(wpt, clamp(ivec2(tx, ty), ivec2(0), ivec2(OQ16W - 1, OQ16H - 1)), 0); wm = max(wm, tw.r); am = max(am, tw.a); }
+	bool s2b = am >= 1.0 / 255.0 && texelFetch(wpt, ivec2(0), 0).a < 0.5;   // frame mark (uniform)
+	float lgt = 0.0; vec3 Lc = vec3(0.0); bool lcok = false;
+	// Screen-fixed light over moving ground: the place has the same wide light in N and N+1, the content
+	// brought by the block vector has a different light, the two sources disagree, and all three points
+	// are on the same surface (depth). Then the N/N+1 average is used in place.
+	if (ext.e[40] == 0x4C505A31u && uintBitsToFloat(ext.e[101]) > 0.5) {
+		vec2 pb = vec2(ob) + 2.0, m = texelFetch(dmt, clamp(ob / 4, ivec2(0), ivec2(OQ4W - 1, OQ4H - 1)), 0).xy, h = 0.5 * m;
+		vec2 qa = pb + h, qb = pb - h;
+		if (dot(m, m) > PXS(6.0) * PXS(6.0) && qa.x >= 0.0 && qa.y >= 0.0 && qa.x < float(OUT_W) && qa.y < float(OUT_H) && qb.x >= 0.0 && qb.y >= 0.0 && qb.x < float(OUT_W) && qb.y < float(OUT_H)) {
+			vec3 Lh = LW(pb); Lc = Lh; lcok = true; float av = 0.5 * (Lh.r + Lh.g);
+			float ag = clamp(1.0 - (abs(Lh.r - Lh.g) / (av + 0.02) - 0.06) / 0.04, 0.0, 1.0);
+			// Level 3: also accept "same light almost in place" (within +-48 px), only with fast ground motion
+			// and the same surface in N and N+1.
+			if (uintBitsToFloat(ext.e[101]) > 2.5 && ag < 1.0 && dot(m, m) > PXS(32.0) * PXS(32.0)) {
+				vec2 u0 = pb / OS, t = PXS(48.0) / OS;
+				vec2 a = textureLod(sampler2D(rl8, samp), u0 + vec2(t.x, 0.0), 0.0).rg, b = textureLod(sampler2D(rl8, samp), u0 - vec2(t.x, 0.0), 0.0).rg;
+				vec2 c2 = textureLod(sampler2D(rl8, samp), u0 + vec2(0.0, t.y), 0.0).rg, d2 = textureLod(sampler2D(rl8, samp), u0 - vec2(0.0, t.y), 0.0).rg;
+				vec2 lo = min(Lh.rg, min(min(a, b), min(c2, d2))), hi = max(Lh.rg, max(max(a, b), max(c2, d2)));
+				float dn = max(max(Lh.g - hi.r, lo.r - Lh.g), max(Lh.r - hi.g, lo.g - Lh.r));
+				float ag2 = clamp(1.0 - (max(dn, 0.0) / (av + 0.02) - 0.06) / 0.04, 0.0, 1.0);
+				if (ag2 > ag) {
+					ivec2 g = clamp(ivec2(round((pb + 0.5) * vec2(RW, RH) / OS - 0.5)), ivec2(0), ivec2(RW - 1, RH - 1));
+					float z1 = texelFetch(dpt, g, 0).x, z0 = texelFetch(pdht, min(g / 2, textureSize(pdht, 0) - 1), 0).x;
+					ag = max(ag, ag2 * (z1 > 1e-5 ? clamp(1.0 - (abs(z1 - z0) / z1 - 0.03) / 0.03, 0.0, 1.0) : 0.0));
+				}
+			}
+			if (ag > 0.0) {
+				float e1 = LW(qb).g; lgt = ag * clamp((abs(log((av + 0.02) / (e1 + 0.02))) - 0.04) / 0.06, 0.0, 1.0);
+				if (lgt > 0.0) { float e0 = LW(qa).r; lgt = lgt * clamp((abs(e1 - e0) / (0.5 * (e1 + e0) + 0.02) - 0.08) / 0.08, 0.0, 1.0); }
+				if (lgt > 0.0) {
+					vec2 s = vec2(RW, RH) / OS; ivec2 lim = ivec2(RW - 1, RH - 1);
+					float zi = texelFetch(dpt, clamp(ivec2(round((pb + 0.5) * s - 0.5)), ivec2(0), lim), 0).x;
+					float za = texelFetch(dpt, clamp(ivec2(round((qa + 0.5) * s - 0.5)), ivec2(0), lim), 0).x;
+					float zb = texelFetch(dpt, clamp(ivec2(round((qb + 0.5) * s - 0.5)), ivec2(0), lim), 0).x;
+					lgt *= zi > 1e-5 ? clamp(1.0 - (abs(za - zi) / zi - 0.08) / 0.08, 0.0, 1.0) * clamp(1.0 - (abs(zb - zi) / zi - 0.08) / 0.08, 0.0, 1.0) : 0.0;
+				}
+			}
+		}
+		// Level 2: leftover shadow at the side border the ground leaves through, where only N is available.
+		// Applies when the generated frame is darker than the place in both real frames, the source did not
+		// brighten from N to N+1, and N+1 at the other end is brighter than the generated frame.
+		float db = h.x < 0.0 ? float(OUT_W - 1) - pb.x : pb.x;
+		if (lgt < 1.0 && uintBitsToFloat(ext.e[101]) > 1.5 && dot(m, m) > PXS(6.0) * PXS(6.0) && abs(h.x) > 1e-4 && db < 2.0 * abs(h.x) + PXS(16.0)
+		    && qa.x >= 0.0 && qa.y >= 0.0 && qa.x < float(OUT_W) && qa.y < float(OUT_H)) {
+			vec3 Lp = lcok ? Lc : LW(pb); float av = 0.5 * (Lp.r + Lp.g);
+			float oo = clamp(((min(Lp.r, Lp.g) - Lp.b) / (av + 0.02) - 0.10) / 0.10, 0.0, 1.0);
+			if (oo > 0.0) {
+				vec3 La = LW(qa);
+				float l73 = oo * clamp(1.0 - ((La.g - La.r) / (0.5 * (La.r + La.g) + 0.02) - 0.06) / 0.04, 0.0, 1.0);
+				if (l73 > 0.0 && qb.x >= 0.0 && qb.y >= 0.0 && qb.x < float(OUT_W) && qb.y < float(OUT_H)) { float e1 = LW(qb).g;
+					l73 *= clamp(((e1 - Lp.b) / (0.5 * (e1 + Lp.b) + 0.02) - 0.08) / 0.08, 0.0, 1.0); }
+				if (l73 > 0.0) {
+					l73 = min(2.0 * l73, 1.0);
+					vec2 s = vec2(RW, RH) / OS; ivec2 lim = ivec2(RW - 1, RH - 1);
+					float zi = texelFetch(dpt, clamp(ivec2(round((pb + 0.5) * s - 0.5)), ivec2(0), lim), 0).x;
+					float za = texelFetch(dpt, clamp(ivec2(round((qa + 0.5) * s - 0.5)), ivec2(0), lim), 0).x;
+					l73 *= zi > 1e-5 ? clamp(1.0 - (abs(za - zi) / zi - 0.08) / 0.08, 0.0, 1.0) : 0.0;
+					vec4 ua = UITF(clamp(ivec2(qa), ivec2(0), ivec2(OUT_W - 1, OUT_H - 1)));   // source on the HUD or minimap: skip
+					if (max(ua.a, max(ua.r, max(ua.g, ua.b))) >= 0.02 || (qa.x >= float(OPX(52)) && qa.x < float(OPX(680)) && qa.y >= float(OPX(1740)) && qa.y < float(OPX(2110)))
+					    || (pb.x >= float(OPX(52)) && pb.x < float(OPX(680)) && pb.y >= float(OPX(1740)) && pb.y < float(OPX(2110)))) l73 = 0.0;
+					lgt = max(lgt, l73);
+				}
+			}
+		}
+	}
+	// ---- sombra2 B: block gates
+	float bw = 0.0; ivec2 hvb = ivec2(0);
+	if (s2b) {
+		ivec2 cd = ivec2(round(texelFetch(wpt, clamp((ob + 2) / 16, ivec2(0), ivec2(OQ16W - 1, OQ16H - 1)), 0).gb * 255.0));
+		vec2 pb = vec2(ob) + 2.0, m = texelFetch(dmt, clamp(ob / 4, ivec2(0), ivec2(OQ4W - 1, OQ4H - 1)), 0).xy, hv = vec2(cd - 128);
+		vec2 sa = pb + hv, sb = pb - hv;
+		if (cd.x > 0 && dot(m, m) > PXS(6.0) * PXS(6.0) && length(m - 2.0 * hv) > PXS(4.0) && min(min(sa.x, sa.y), min(sb.x, sb.y)) >= 2.0 && max(sa.x, sb.x) < float(OUT_W - 2) && max(sa.y, sb.y) < float(OUT_H - 2)) {
+			vec2 s = vec2(RW, RH) / OS; ivec2 lim = ivec2(RW - 1, RH - 1);
+			ivec2 g = clamp(ivec2(round((pb + 0.5) * s - 0.5)), ivec2(0), lim);
+			float z1 = texelFetch(dpt, g, 0).x, z0 = texelFetch(pdht, min(g / 2, textureSize(pdht, 0) - 1), 0).x;
+			float zu = texelFetch(dpt, clamp(ivec2(round((pb + vec2(0.0, -PXS(32.0)) + 0.5) * s - 0.5)), ivec2(0), lim), 0).x;
+			float zd = texelFetch(dpt, clamp(ivec2(round((pb + vec2(0.0, PXS(32.0)) + 0.5) * s - 0.5)), ivec2(0), lim), 0).x;
+			if (z1 > 1e-5 && (zd - zu) > 0.03 * z1) {
+				vec3 cw = vec3(uintBitsToFloat(ext.e[115]), uintBitsToFloat(ext.e[116]), uintBitsToFloat(ext.e[117]));
+				vec3 ct = vec3(uintBitsToFloat(ext.e[118]), uintBitsToFloat(ext.e[119]), uintBitsToFloat(ext.e[120])); float cf = uintBitsToFloat(ext.e[121]);
+				vec2 xy = (pb * 0.25 - vec2(OQ8W, OQ8H)) / cf; vec3 P = vec3(xy, 1.0) / z1; float th = length(cw);
+				if (th >= 1e-12) { vec3 kk = cw / th; P = P * cos(th) + cross(kk, P) * sin(th) + kk * dot(kk, P) * (1.0 - cos(th)); }
+				vec3 Q = P + ct; vec2 cv = 4.0 * (cf * Q.xy / Q.z - cf * xy);
+				// The block vector is the mid-frame one (read half a vector away, and changed by the forward search next to a car), so it
+				// is compared loosely with the camera's: this gate only keeps the moving things out (own car, character, NPCs: their
+				// vector is far from the world's); the exact 2 px test is lwa2's, on the raw vector of the texel.
+				if (length(m - cv) <= PXS(8.0) + 0.25 * length(cv))   // static world
+					bw = clamp(1.0 - (abs(z1 - z0) / z1 - 0.03) / 0.03, 0.0, 1.0);   // same surface in N and N+1
+			}
+		}
+		hvb = cd - 128;
+	}
+	if (wm < 1.0 / 255.0 && lgt <= 0.0 && bw <= 0.0) return;
+	float cg = lpz_cg(), lgb = lgt * cg;   // (RC20)
+	bool menu = ui.w[0] != 0u && ui.w[2] != 0u, mm = ext.e[27] == 0x4D4D4150u;
+	for (int i = 0; i < 16; i++) {
+		ivec2 o = ob + ivec2(i & 3, i >> 2);
+		if (o.x >= OUT_W + min(pc.EW, 0) || o.y >= OUT_H) continue;
+		vec2 uv = (vec2(o) + 0.5) / OS;
+#if (OUT_H % 16) == 0
+		vec4 wq = textureLod(sampler2D(wpt, samp), uv, 0.0); float wp = wq.r, wb = bw > 0.0 ? wq.a * bw : 0.0;
+#else   // (TEST94) the 1/16 weight map has a partial last row (1080p)
+		vec4 wq = textureLod(sampler2D(wpt, samp), uv * vec2(1.0, float(OUT_H) / float(OQ16H * 16)), 0.0); float wp = wq.r, wb = bw > 0.0 ? wq.a * bw : 0.0;
+#endif
+		wp *= cg; wb *= cg;
+		if (wp < 1.0 / 255.0 && lgb <= 0.0 && wb < 1.0 / 255.0) continue;
+		if (lpz_cnt(o)) continue;   // overlay
+		if (menu && o.x >= OPX(2570) && o.x < OPX(2570) + OPX(1200) && o.y >= OPX(340) && o.y < OPX(340) + OPX(1464)) continue;   // menu
+		if (mm && o.x >= OPX(84) && o.x < OPX(648) && o.y >= OPX(1772) && o.y < OPX(2078)) continue;   // minimap
+		vec4 u = UITF(o);
+		if (max(u.a, max(u.r, max(u.g, u.b))) >= 0.02) continue;   // game HUD
+		vec3 r = textureLod(sampler2D(rl8, samp), uv, 0.0).rgb;
+		vec3 c = imageLoad(gen, o).rgb;
+		float lb = dot(c, vec3(0.299, 0.587, 0.114));
+		// Gain towards the average light of the real frames; clearly brighter pixels (out_) are kept.
+		float gpl = (0.5 * (r.r + r.g) + 0.02) / (r.b + 0.02);
+		float out_ = clamp((lb / (r.b + 0.02) - 1.3) / 0.5, 0.0, 1.0);
+		float gain = 1.0 + wp * (clamp(gpl, 0.5, 1.0) - 1.0) * (1.0 - out_);
+		// Brightening: only up to the darker real frame, and only for translucent shadow.
+		if (gpl >= 1.0) {
+			float tg = min(r.r, r.g), rm = textureLod(sampler2D(rmn, samp), uv, 0.0).r;
+			float sp = (tg - r.b) / max(tg - rm, 0.02);
+			float gup = 1.0 + ((tg + 0.02) / (r.b + 0.02) - 1.0) * clamp((0.75 - sp) / 0.25, 0.0, 1.0);
+			gain = 1.0 + wp * (clamp(min(gpl, gup), 1.0, 1.6) - 1.0);
+		}
+		if (wp < 1.0 / 255.0) gain = 1.0;
+		c = clamp(c * gain, 0.0, 1.0);
+		if (lgb > 0.0) c = mix(c, 0.5 * (texelFetch(prevt, o, 0).rgb + texelFetch(curt, o, 0).rgb), lgb);
+		if (wb >= 1.0 / 255.0) {   // sombra2 B: the content along the caster's path
+			ivec2 hv = hvb;
+			ivec2 oa = clamp(o + hv, ivec2(0), ivec2(OUT_W - 1, OUT_H - 1)), ob2 = clamp(o - hv, ivec2(0), ivec2(OUT_W - 1, OUT_H - 1));
+			vec4 ua = UITF(oa), ub = UITF(ob2);   // a source on the game HUD or on the minimap: leave the pixel
+			bool hs = max(max(ua.a, max(ua.r, max(ua.g, ua.b))), max(ub.a, max(ub.r, max(ub.g, ub.b)))) >= 0.02
+			       || (mm && ((oa.x >= OPX(84) && oa.x < OPX(648) && oa.y >= OPX(1772) && oa.y < OPX(2078)) || (ob2.x >= OPX(84) && ob2.x < OPX(648) && ob2.y >= OPX(1772) && ob2.y < OPX(2078))));
+			if (!hs) c = mix(c, 0.5 * (texelFetch(prevt, oa, 0).rgb + texelFetch(curt, ob2, 0).rgb), wb);
+		}
+		GSTORE(gen, o, vec4(c, 1.0));
+	}
+}

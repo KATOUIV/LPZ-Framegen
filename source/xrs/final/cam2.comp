@@ -1,0 +1,164 @@
+// (TEST90 WP2, cam2) camera of the frame for the shadow passes (tune sombra2). Replaces rg_cam in its pass (same bindings)
+// only while the rigid detector is off (memvet 0, camada 0): there rg_cam returns after the header and nobody has a camera.
+// Same model and solver as rg_cam (6-parameter camera, iteratively reweighted Gauss-Newton on the game's vectors + depth,
+// one point every 10 px of the 960x540 grid), written without subgroup operations (sums through shared memory) and without
+// the point cache in the RGB buffer (the points are read again every iteration). The RGB buffer gets exactly what rg_cam
+// writes with the detector off; the camera goes to EXT[115..121] (q, f), EXT[122] = 1 when it explains the static world
+// (enough points within 2 px), EXT[123] = points within 2 px, EXT[124] = points used, EXT[125] = camera still (tag 0x5354, with
+// hysteresis, for gdec2), EXT[126] = weight of B (ramp, for lwa2).
+// Inputs: motion vectors, depth, HUD mask. Outputs: RGB header + moving flags (as rg_cam), EXT[115..124].
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+layout(push_constant) uniform Params { int EW, EH; } pc;
+// (TEST94) output size: same macros as ../shaders/lpz_out.glsl (this file has no includes)
+#ifndef OUT_W
+#define OUT_W 3840
+#define OUT_H 2160
+#endif
+#define OQ4W (OUT_W / 4)
+#define OQ4H (OUT_H / 4)
+#define OQ16W (OUT_W / 16)
+#define OQ16H ((OUT_H + 15) / 16)
+#define OPX(x) ((x) * OUT_W / 3840)
+#if OUT_W == 3840
+#define PXS(x) (x)
+#else
+#define PXS(x) ((x) * (float(OUT_W) / 3840.0))
+#endif
+#ifndef ITN
+#define ITN 4
+#endif
+layout(local_size_x = 128) in;
+layout(binding = 0) uniform texture2D mvt;
+layout(binding = 1) uniform texture2D dpt;
+layout(binding = 2) uniform texture2D hdt;   // 240x135 HUD mask: r = HUD nearby
+layout(std430, binding = 3) buffer EXTB { uint e[]; } ext;
+layout(std430, binding = 4) buffer RGB { uint r[]; } rg;
+const int QW = OUT_W / 4, QH = OUT_H / 4, NPT = 96 * 54;
+#if OUT_W == 3840
+#define PTQ(i) ivec2(((i) % 96) * 10, ((i) / 96) * 10)
+#else
+#define PTQ(i) ivec2(((i) % 96) * QW / 96, ((i) / 96) * QH / 54)
+#endif
+const vec2 OS = vec2(OUT_W, OUT_H);
+shared float part[128 * 27];
+shared float red[27];
+shared float qs[6];
+shared uint cnt[128 * 2];
+const float ITS[8] = float[8](PXS(4.0), PXS(4.0), PXS(2.0), PXS(1.5), PXS(1.0), PXS(1.0), PXS(1.0), PXS(1.0));   // residual scale per iteration (px)
+vec3 rotv(vec3 w, vec3 P) { float th = length(w); if (th < 1e-12) return P; vec3 k = w / th; return P * cos(th) + cross(k, P) * sin(th) + k * dot(k, P) * (1.0 - cos(th)); }
+// point i of the grid: P (xyz), V (vector in 960 px); returns 0 = unused, 1 = scene, 2 = sky
+float point(int i, float f, int RW, int RH, out vec3 P, out vec2 V) {
+	P = vec3(0.0, 0.0, 1.0); V = vec2(0.0);
+	ivec2 q = PTQ(i);
+	if (!(q.x >= OPX(20) && q.x < QW - OPX(20) && q.y >= OPX(20) && q.y < QH - OPX(20)) || texelFetch(hdt, clamp(q / 4, ivec2(0), ivec2(OQ16W - 1, OQ16H - 1)), 0).r > 0.5) return 0.0;
+	ivec2 tx = clamp(ivec2(floor(vec2(q) * vec2(RW, RH) / vec2(QW, QH))), ivec2(0), ivec2(RW - 1, RH - 1));
+	V = texelFetch(mvt, tx, 0).xy * (float(OQ4W) / float(pc.EW)); float Z = texelFetch(dpt, tx, 0).x;
+	float x = (float(q.x) + 0.5 - float(OQ4W / 2)) / f, y = (float(q.y) + 0.5 - float(OQ4H / 2)) / f; bool sky = Z <= 0.0;
+	P = vec3(x, y, 1.0) / (sky ? 1e-6 : Z); return sky ? 2.0 : 1.0;
+}
+void main() {
+	int tid = int(gl_LocalInvocationIndex);
+	bool rig = ext.e[40] != 0x4C505A31u || uintBitsToFloat(ext.e[44]) >= 0.5;   // rigid pass enabled
+	bool on = rig || (ext.e[40] == 0x4C505A31u && uintBitsToFloat(ext.e[100]) >= 0.5);
+	float f = float(QW / 2) / tan(radians(48.0));
+	int RW = max(int(ext.e[0]), 1), RH = max(int(ext.e[1]), 1);
+	// header and moving flags: word for word what rg_cam writes
+#ifdef CAM_B   // (RC25 meio_leve 4) only the camera solve: dispatched together with gdec, not alone
+	if (on) return;   // cam3a did everything
+#else
+	if (tid == 0) { rg.r[6] = floatBitsToUint(f); rg.r[7] = 0u; rg.r[8] = rig ? 1u : 0u; rg.r[12] = on ? 1u : 0u; rg.r[9] = 0u; for (int a = 0; a < 6; a++) rg.r[a] = 0u; rg.r[65520] = 0u; rg.r[65521] = 0u; }
+	if (tid < 16) {
+		vec2 s = vec2(RW, RH) / OS; float k = float(RW) / float(pc.EW);
+		vec2 q = vec2(float(tid & 3) * 0.2 + 0.2, float(tid >> 2) * 0.2 + 0.2) * OS;
+		ivec2 p = clamp(ivec2(round((q + 0.5) * s - 0.5)), ivec2(1), ivec2(max(RW - 2, 1), max(RH - 2, 1)));
+		rg.r[16 + tid] = length(texelFetch(mvt, p, 0).xy * k / s) > PXS(6.0) ? 1u : 0u;
+	}
+	if (tid == 0) {
+		// (TEST90-FINAL) EXT[125] = "camera still" for gdec2's sombra2 A, with hysteresis: the 31y2 rule (at most 6 of the 16
+		// frame points moving) cut dry and a count oscillating 6/7 made the shadow under a passing truck blink. Enter still at
+		// <= 5, leave at >= 8; the first frame (no tag: s2_write clears 125 on every list switch) takes the plain rule (<= 6).
+		vec2 s = vec2(RW, RH) / OS; float k = float(RW) / float(pc.EW); int nm = 0;
+		for (int j = 0; j < 16; j++) { vec2 q = vec2(float(j & 3) * 0.2 + 0.2, float(j >> 2) * 0.2 + 0.2) * OS;
+			ivec2 p = clamp(ivec2(round((q + 0.5) * s - 0.5)), ivec2(1), ivec2(max(RW - 2, 1), max(RH - 2, 1)));
+			nm += length(texelFetch(mvt, p, 0).xy * k / s) > PXS(6.0) ? 1 : 0; }
+		uint st = ext.e[125]; bool still = (st >> 16) == 0x5354u ? ((st & 1u) != 0u ? nm <= 7 : nm <= 5) : nm <= 6;
+		ext.e[125] = 0x53540000u | (still ? 1u : 0u);
+	}
+#endif
+#ifdef CAM_A   // header, flags and still state; the solve only while the rigid detector is (still) on
+	if (!on) return;
+#endif
+	float sv = ext.e[40] == 0x4C505A31u ? uintBitsToFloat(ext.e[113]) : 0.0;
+	bool s2 = (sv > 0.5 && sv < 1.5) || (sv > 2.5 && sv < 3.5);   // sombra2 1 or 3: the light-follows-the-caster pass wants the camera
+	if (!on && !s2) { if (tid == 0) { ext.e[122] = 0u; ext.e[126] = 0u; } return; }   // uniform
+	if (tid < 6) qs[tid] = 0.0;
+	barrier();
+	// Gauss-Newton: every iteration accumulates the 6x6 normal equations (21 + 6 sums); thread 0 solves them
+	for (int IT = 0; IT <= ITN; IT++) {
+		if (IT > 0) {
+			if (tid == 0) {
+				// Diagonal scaling, then Gauss-Jordan elimination with partial pivoting
+				float A[6][7]; int n = 0;
+				for (int a = 0; a < 6; a++) for (int b = a; b < 6; b++) { A[a][b] = red[n]; A[b][a] = red[n]; n++; }
+				float D[6]; for (int a = 0; a < 6; a++) D[a] = 1.0 / sqrt(max(A[a][a], 1e-30));
+				for (int a = 0; a < 6; a++) { for (int b = 0; b < 6; b++) A[a][b] *= D[a] * D[b]; A[a][a] += 1e-6; A[a][6] = -red[21 + a] * D[a]; }
+				for (int col = 0; col < 6; col++) {
+					int pv = col; for (int rr = col + 1; rr < 6; rr++) if (abs(A[rr][col]) > abs(A[pv][col])) pv = rr;
+					for (int k = 0; k < 7; k++) { float tmp = A[col][k]; A[col][k] = A[pv][k]; A[pv][k] = tmp; }
+					float d = A[col][col]; if (abs(d) < 1e-20) d = 1e-20;
+					for (int rr = 0; rr < 6; rr++) if (rr != col) { float m = A[rr][col] / d; for (int k = col; k < 7; k++) A[rr][k] -= m * A[col][k]; }
+				}
+				for (int a = 0; a < 6; a++) qs[a] += A[a][6] / (abs(A[a][a]) < 1e-20 ? 1e-20 : A[a][a]) * D[a];
+			}
+			barrier();
+		}
+		float c = ITS[min(IT, 7)];
+		vec3 w = vec3(qs[0], qs[1], qs[2]), t = vec3(qs[3], qs[4], qs[5]);
+		float acc[27]; for (int a = 0; a < 27; a++) acc[a] = 0.0;
+		uint nin = 0u, nus = 0u;
+		for (int i = tid; i < NPT; i += 128) {
+			vec3 P; vec2 V; float tp = point(i, f, RW, RH, P, V);
+			if (tp > 0.5) {
+				bool sky = tp > 1.5; float x = P.x / P.z, y = P.y / P.z;
+				vec3 RP = rotv(w, P), Q = RP + (sky ? vec3(0.0) : t);
+				vec2 res = vec2(f * Q.x / Q.z - f * x, f * Q.y / Q.z - f * y) - V;
+				float e = length(res);
+				nus++; if (e < PXS(2.0)) nin++;
+				float wt = c >= PXS(4.0) ? 1.0 / max(1.0, e / c) : (e < c ? (1.0 - (e / c) * (e / c)) * (1.0 - (e / c) * (e / c)) : 0.0);
+				if (wt > 0.0 && IT < ITN) {
+					vec3 du = f * vec3(1.0 / Q.z, 0.0, -Q.x / (Q.z * Q.z)), dv = f * vec3(0.0, 1.0 / Q.z, -Q.y / (Q.z * Q.z));
+					float Ju[6], Jv[6];
+					for (int a = 0; a < 3; a++) { vec3 ea = vec3(a == 0, a == 1, a == 2); vec3 dQ = cross(ea, RP); Ju[a] = dot(du, dQ); Jv[a] = dot(dv, dQ); Ju[3 + a] = sky ? 0.0 : du[a]; Jv[3 + a] = sky ? 0.0 : dv[a]; }
+					int n = 0;
+					for (int a = 0; a < 6; a++) for (int b = a; b < 6; b++) { acc[n] += wt * (Ju[a] * Ju[b] + Jv[a] * Jv[b]); n++; }
+					for (int a = 0; a < 6; a++) acc[21 + a] += wt * (Ju[a] * res.x + Jv[a] * res.y);
+				}
+			}
+		}
+		if (IT == ITN) { cnt[tid * 2] = nin; cnt[tid * 2 + 1] = nus; break; }   // last round: only counts the points the final camera explains
+		for (int a = 0; a < 27; a++) part[tid * 27 + a] = acc[a];
+		barrier();
+		if (tid < 27) { float s = 0.0; for (int k = 0; k < 128; k++) s += part[k * 27 + tid]; red[tid] = s; }
+		barrier();
+	}
+	barrier();
+	if (tid == 0) {
+		uint ni = 0u, nu = 0u; for (int k = 0; k < 128; k++) { ni += cnt[k * 2]; nu += cnt[k * 2 + 1]; }
+		bool fin = true; for (int a = 0; a < 6; a++) fin = fin && !isnan(qs[a]) && !isinf(qs[a]);
+		bool val = fin && nu >= 600u && ni * 5u >= nu * 2u;   // 40% of the points within 2 px: the camera is the static world's
+		float r0 = uintBitsToFloat(ext.e[126]); r0 = (r0 >= 0.0 && r0 <= 1.0) ? r0 : 0.0;
+		// (sombra_fix, EXT[127]) a camera that fails for a frame after a valid one: B keeps the last valid camera (EXT[115..121]
+		// untouched) and fades (ramp - 0.5) instead of switching off at once; a second failed frame turns it off
+		bool hold = !val && ext.e[40] == 0x4C505A31u && uintBitsToFloat(ext.e[127]) > 0.5 && ext.e[122] == 1u && r0 > 0.5;
+		if (!hold) { for (int a = 0; a < 6; a++) ext.e[115 + a] = floatBitsToUint(qs[a]); ext.e[121] = floatBitsToUint(f); }
+		ext.e[123] = ni; ext.e[124] = nu;
+		ext.e[122] = (val || hold) ? 1u : 0u;
+		// (TEST90-FINAL) EXT[126] = weight of B: up by 0.25 per valid frame, 0 at once when the camera is not valid (B never runs
+		// on a bad camera); a valid/invalid oscillation can only blink B at a quarter of its strength.
+		ext.e[126] = floatBitsToUint(val ? min(r0 + 0.25, 1.0) : hold ? r0 - 0.5 : 0.0);
+	}
+	if (on && tid < 6) rg.r[tid] = floatBitsToUint(qs[tid]);   // only while the list is being switched back to rg_cam
+}

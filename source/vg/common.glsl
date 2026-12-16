@@ -4,7 +4,6 @@
 #extension GL_EXT_samplerless_texture_functions : require
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(push_constant) uniform Params { int EW, EH; } pc;
-const float T = 0.5;   // instante do quadro gerado (0 = anterior, 1 = atual)
 // Output (the game's display buffers): 3840x2160 unless compiled for another swapchain (-DOUT_W=2560 -DOUT_H=1440).
 // OSI/OSF scale a distance given in 4K output pixels to this output (constants: the 4K build compiles to the same SPIR-V).
 // The game's HUD layer stays 3840x2160 at a 1440p swapchain (its post/UI still run at 4K): the 4K build reads it at the
@@ -30,3 +29,7 @@ const float T = 0.5;   // instante do quadro gerado (0 = anterior, 1 = atual)
 #define MB2 940000
 #define MREF 1000000
 #endif
+#ifndef T_GEN
+#define T_GEN 0.5
+#endif
+const float T = T_GEN;   // instante do quadro gerado (0 = anterior, 1 = atual; 1.5 = extrapolacao, meio quadro a frente)

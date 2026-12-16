@@ -1,0 +1,8 @@
+// (RC25 meio_leve 1) mbl3r: mbl2r without the blur2 part, only the edge bands of the real frame
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define MBL_LEAN
+#define MBL2_REAL
+#include "../final/mbl2.glsl"

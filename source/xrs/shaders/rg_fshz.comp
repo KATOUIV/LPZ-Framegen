@@ -1,0 +1,143 @@
+// Zone maps for rg_fsh on a 240x135 grid (16 sample points per cell). Zone map: ground around cars where the
+// light changes while the colour stays (a moving shadow). Extra zones: places where the optical flow explains the
+// current frame better than the game vectors. Both are guarded so the flow result must be plausible.
+// Also counts scene-cut evidence in RGB[65520] and RGB[65521].
+// Inputs: previous/current frame, VQ, RGB, EXTB, generated frame, optical flow, HUD mask. Outputs: two coverage maps.
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "rg_common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler samp;
+layout(binding = 1) uniform texture2D prevt;   // previous frame (N)
+layout(binding = 2) uniform texture2D curt;   // current frame (N+1)
+layout(binding = 3) uniform texture2D vq;   // VQ from rg_mov: (vector, depth, moving) of the current frame at 960x540
+layout(std430, binding = 4) buffer RGB { uint r[]; } rg;   // only the scene-cut counters are written
+layout(std430, binding = 5) readonly buffer EXTB { uint e[]; } ext;
+layout(binding = 6, rgba8) uniform readonly image2D outi;
+layout(binding = 8, r32f) uniform writeonly image2D zmi;   // zone map
+layout(binding = 7) uniform itexture2D oft;
+layout(binding = 9) uniform texture2D hdt;   // 240x135 HUD mask: r = HUD nearby
+layout(binding = 10, r32f) uniform writeonly image2D z2i;   // extra-zone coverage
+float rf(uint i) { return uintBitsToFloat(rg.r[i]); }
+vec3 C(vec2 q) { return textureLod(sampler2D(curt, samp), (q + 0.5) / OS, 0.0).rgb; }
+vec3 P(vec2 q) { return textureLod(sampler2D(prevt, samp), (q + 0.5) / OS, 0.0).rgb; }
+vec3 ycc(vec3 c) { return 255.0 * vec3(dot(c, vec3(0.299, 0.587, 0.114)), 0.713 * (c.r - dot(c, vec3(0.299, 0.587, 0.114))), 0.564 * (c.b - dot(c, vec3(0.299, 0.587, 0.114)))); }
+vec2 ofv(vec2 u) {   // optical flow, bilinear between the 8x8 blocks
+	vec2 g = u / 8.0 - 0.5; ivec2 i = ivec2(floor(g)); vec2 f = g - vec2(i);
+	vec2 a = vec2(texelFetch(oft, clamp(i, ivec2(0), ivec2(OQ32W - 1, OQ32H - 1)), 0).xy), b = vec2(texelFetch(oft, clamp(i + ivec2(1, 0), ivec2(0), ivec2(OQ32W - 1, OQ32H - 1)), 0).xy);
+	vec2 c = vec2(texelFetch(oft, clamp(i + ivec2(0, 1), ivec2(0), ivec2(OQ32W - 1, OQ32H - 1)), 0).xy), d = vec2(texelFetch(oft, clamp(i + ivec2(1, 1), ivec2(0), ivec2(OQ32W - 1, OQ32H - 1)), 0).xy);
+	return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+vec3 FM(vec2 p, vec2 u) { vec2 h = 2.0 * ofv(u); return 0.5 * (P(p + h) + C(p - h)); }   // half vector, 960 grid -> 4K
+vec2 VG(vec2 u) { return texelFetch(vq, clamp(ivec2(u), ivec2(0), ivec2(QW - 1, QH - 1)), 0).xy; }
+bool box3(vec3 F, vec2 q, bool cur) {   // F within the 3x3 min/max (4 px step) with a small tolerance
+	vec3 mn = vec3(9.0), mx = vec3(-9.0);
+	for (int j = 0; j < 9; j++) { vec2 d = PXS(4.0) * vec2(j % 3 - 1, j / 3 - 1); vec3 c = cur ? C(q + d) : P(q + d); mn = min(mn, c); mx = max(mx, c); }
+	return all(greaterThanEqual(F, mn - 0.045)) && all(lessThanEqual(F, mx + 0.045));
+}
+// The flow result is plausible: it exists in either frame along the game vector, or in place in both
+bool gok(vec2 p, vec2 u) {
+	vec3 F = FM(p, u); vec2 hv = 2.0 * VG(u);
+	return box3(F, p - hv, true) || box3(F, p + hv, false) || (box3(F, p, false) && box3(F, p, true));
+}
+float Zq(vec2 u) { return texelFetch(vq, clamp(ivec2(u), ivec2(0), ivec2(QW - 1, QH - 1)), 0).z; }
+// Smallest distance from X to the four real sources
+float dX(vec3 X, vec2 p, vec2 hv) { vec3 a = C(p - hv), b = P(p + hv), c = P(p), d = C(p);
+	return min(min(dot(abs(X - a), vec3(1.0)), dot(abs(X - b), vec3(1.0))), min(dot(abs(X - c), vec3(1.0)), dot(abs(X - d), vec3(1.0)))); }
+bool trava(vec2 p, vec2 u);
+float zona(vec2 u, bool own, uint n, bool car, bool pon) {   // zone weight (0..1) at 960-grid point u
+	vec2 p = 4.0 * u - 0.5; float Z = Zq(u);
+	if (Z > 0.012) return 0.0;
+	float m = 0.0;
+	// Player vehicle area: ground only (upright things are left out)
+	if (own && u.x >= float(QW / 4) && u.x < float(QW * 3 / 4) && u.y >= float(QH * 11 / 20)) { bool empe = Z > 0.004 && Zq(u + vec2(0.0, PXS(16.0))) <= Z * 1.07; if (!empe) m = 1.0; }
+	if (m < 1.0) for (uint k = 0u; k < n; k++) {
+		uint o = CB + 16u * k; vec4 b = vec4(rf(o + 7u), rf(o + 8u), rf(o + 9u), rf(o + 10u)); float zc = rf(o + 2u), h = b.w - b.y + 1.0, w = b.z - b.x + 1.0;
+		if (h > 1.2 * w || b.w < PXS(200.0)) continue;
+		// Mode 5: only the front/rear ends and the bottom/shadow band of the car
+		if (pon) { vec2 vm = vec2(rf(o), rf(o + 1u)); float ex = PXS(20.0) + abs(vm.x);
+			bool xx = u.x >= b.x - ex && u.x <= b.z + ex, yy = u.y >= b.y - PXS(8.0) && u.y <= b.w + PXS(30.0);
+			if (xx && yy && (u.x <= b.x + ex || u.x >= b.z - ex || u.y >= b.y + 0.75 * h)) { m = 1.0; break; } continue; }
+		// Mode 3: the whole car box plus 30 px
+		if (car) { if (u.x >= b.x - PXS(30.0) && u.x <= b.z + PXS(30.0) && u.y >= b.y - PXS(8.0) && u.y <= b.w + PXS(30.0)) { m = 1.0; break; } continue; }
+		// Default: ground near the car where luma changes and chroma does not
+		if (u.x < b.x - PXS(30.0) || u.x > b.z + PXS(30.0) || u.y > b.w + PXS(30.0) || u.y < b.y + 0.4 * h) continue;
+		if (Z < zc * 1.12 && Z > zc / 1.12) continue;
+		vec2 hv = 4.0 * VG(u); vec3 ds = vec3(0.0);
+		for (int t = 0; t < 5; t++) { vec2 d = t == 0 ? vec2(0.0) : PXS(6.0) * vec2(t == 1 ? 1 : (t == 2 ? -1 : 0), t == 3 ? 1 : (t == 4 ? -1 : 0)); ds += ycc(P(p + d + hv)) - ycc(C(p + d)); }
+		ds /= 5.0;
+		m = max(m, clamp((abs(ds.x) - 6.0) / 10.0, 0.0, 1.0) * clamp(1.0 - (abs(ds.y) + abs(ds.z) - 4.0) / 8.0, 0.0, 1.0));
+	}
+	if (m <= 0.0) return 0.0;
+	return trava(p, u) ? m : 0.0;
+}
+// Guard: plausible flow, and not farther from the real sources than the current result (5 taps)
+bool trava(vec2 p, vec2 u) {
+	if (!gok(p, u)) return false;
+	float df = 0.0;
+	for (int t = 0; t < 5; t++) { vec2 d = t == 0 ? vec2(0.0) : PXS(8.0) * vec2(t == 1 ? 1 : (t == 2 ? -1 : 0), t == 3 ? 1 : (t == 4 ? -1 : 0));
+		vec2 q = p + d, uq = (q + 0.5) / 4.0, hv = 2.0 * VG(uq);
+		df += dX(FM(q, uq), q, hv) - dX(imageLoad(outi, clamp(ivec2(q), ivec2(0), ivec2(OUT_W - 1, OUT_H - 1))).rgb, q, hv); }
+	return df < 0.0;
+}
+float lu(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+bool nocarro(vec2 u, uint n, float pad) {   // inside some car box (+ pad px of the 960 grid)
+	for (uint k = 0u; k < n; k++) { uint o = CB + 16u * k; vec4 b = vec4(rf(o + 7u), rf(o + 8u), rf(o + 9u), rf(o + 10u)); float h = b.w - b.y + 1.0, w = b.z - b.x + 1.0;
+		if (h > 1.2 * w || b.w < PXS(200.0)) continue;
+		if (u.x >= b.x - pad && u.x <= b.z + pad && u.y >= b.y - pad && u.y <= b.w + pad) return true; }
+	return false;
+}
+void main() {
+	ivec2 c = ivec2(gl_GlobalInvocationID.xy);
+	if (c.x >= OQ16W || c.y >= OQ16H) return;
+	bool on = ext.e[40] == 0x4C505A31u;
+	float K = on ? uintBitsToFloat(ext.e[48]) : 0.0, K2 = on ? uintBitsToFloat(ext.e[51]) : 0.0, KC = on ? uintBitsToFloat(ext.e[57]) : 0.0;
+	uint n = min(rg.r[7], 8u); bool own = c.x >= OPX(58) && c.x < OPX(182) && c.y >= OPX(72);
+	// Cell statistics (16 points): error of the game vector, error of the flow, brightest luma, scene-cut sums
+	float sm = 0.0, sf = 0.0, s1 = 0.0, sF = 0.0, s0 = 0.0, mx = 0.0;
+	if (K2 >= 0.5 || KC >= 0.5) for (int j = 0; j < 16; j++) {
+		vec2 u = vec2(4 * c) + vec2(j & 3, j >> 2) + 0.5, p = 4.0 * u - 0.5;
+		float l1 = lu(C(p)), lv = lu(P(p + 4.0 * VG(u))), lf = lu(P(p + 4.0 * ofv(u)));
+		sm += abs(l1 - lv); sf += abs(l1 - lf); s1 += l1; sF += lf; mx = max(mx, l1);
+		if (KC >= 0.5) s0 += lu(P(p));
+	}
+	// Scene-cut evidence: the flow-warped previous frame does not match the current one; plus the in-place difference
+	if (KC >= 0.5) {
+		if (abs(s1 - sF) / 16.0 > 0.06) atomicAdd(rg.r[65520], 1u);
+		atomicAdd(rg.r[65521], uint(abs(s1 - s0) / 16.0 * 1000.0 + 0.5));
+	}
+	float em = sm / 16.0, ef = sf / 16.0;
+	// Extra zones stay away from the borders, the HUD and close objects moving on their own
+	bool z2 = K2 >= 0.5 && c.x >= PXI(3) && c.x <= OQ16W - 1 - PXI(3) && c.y >= PXI(3) && c.y <= OQ16H - 1 - PXI(3);
+	if (z2) for (int j = 0; j < 9 && z2; j++) if (texelFetch(hdt, clamp(c + ivec2(j % 3 - 1, j / 3 - 1), ivec2(0), ivec2(OQ16W - 1, OQ16H - 1)), 0).r > 0.5) z2 = false;
+	vec2 uc = vec2(4 * c) + 2.0;
+	if (z2) for (int t = 0; t < 5 && z2; t++) {
+		vec2 d = t == 0 ? vec2(0.0) : PXS(16.0) * vec2(t == 1 ? 1 : (t == 2 ? -1 : 0), t == 3 ? 1 : (t == 4 ? -1 : 0));
+		vec4 q = texelFetch(vq, clamp(ivec2(uc + d), ivec2(0), ivec2(QW - 1, QH - 1)), 0); if (q.z > 0.012 && q.w > 0.5) z2 = false; }
+	bool hi = false, ganha = false, cE = false;
+	// Extra-zone tests: bright edge, flow beating the game vector, or world motion outside the car boxes
+	if (z2) {
+		float mn9 = 0.0; for (int j = 0; j < 9; j++) mn9 += lu(C(4.0 * (uc + PXS(20.0) * vec2(j % 3 - 1, j / 3 - 1)) - 0.5));
+		hi = mx > 0.7 || mx - mn9 / 9.0 > 0.15;
+		ganha = ef < em - 0.02 && em > 0.04;
+		cE = ef < em - 0.04 && !nocarro(uc, n, PXS(15.0));
+		z2 = ganha || cE;
+	}
+	float a = 0.0, a2 = 0.0;
+	// Coverage of both maps over the 16 points
+	if ((K >= 0.5 && (own || n > 0u)) || z2) for (int j = 0; j < 16; j++) {
+		vec2 u = vec2(4 * c) + vec2(j & 3, j >> 2) + 0.5;
+		float m = (K >= 0.5 && (own || n > 0u)) ? zona(u, own, n, K >= 2.5 && K < 3.5, K >= 4.5) : 0.0;
+		a += m;
+		if (!z2 || m > 0.0) continue;
+		vec4 q = texelFetch(vq, clamp(ivec2(u), ivec2(0), ivec2(QW - 1, QH - 1)), 0);
+		if (q.z > 0.012) continue;
+		bool zp = (hi && ganha) || (cE && q.w < 0.5);
+		if (!zp && ganha && length(ofv(u) - q.xy) > PXS(2.0) && nocarro(u, n, 0.0)) zp = true;
+		if (zp && trava(4.0 * u - 0.5, u)) a2 += 1.0;
+	}
+	imageStore(zmi, c, vec4(a / 16.0));
+	imageStore(z2i, c, vec4(a2 / 16.0));
+}

@@ -1,0 +1,82 @@
+// XRS Lite (TEST84-LITE): the camera of the Lite comes from the GAME, not from a fit. Replaces lt_cam (TEST83: 512 threads and
+// 57 KB of LDS, the only kernel ever sent to the console beyond 32 KB of LDS; the first Lite list hung the GPU).
+// One wave (32 threads, wave32, ~1.3 KB of LDS, no subgroup operations).
+// Source: the game's global camera (0xDC26970: right, forward, up, position + map cell in word 15), copied by the blob into the
+// UI buffer words 256..271 at every list (the same data camjogo/vg_es_cam use; LPZ_LATENCY_TEST builds). Eixos: linhas
+// [right, -up, forward]; world position = local + 32 * cell; game depth Z = 0.05 / metres; focal = 0.5208 x width
+// (all measured: research/rb32, 05/12; PC check t84/rb32pair.py: N+1 -> N field vs game vectors, median 0.2-0.6 px).
+// 1) Ring of the last 4 DISTINCT valid cameras (LCJ[32..95], newest first). 2) Which neighbour pair is N+1 -> N is not fixed (the
+// game sometimes repeats a camera; on rb32 the matching pair moved by one in 4 of 11 captures): the 3 candidate pairs
+// (0->1, 1->2, 2->3) are projected on 256 points of the game's own vectors + depth, the pair with the most points within
+// 1.5 px (+5%) is used if it explains >= 50% of the points. No parameter is estimated: only the game's cameras are used.
+// No valid pair: state 0 -> lt_cq writes the game vector itself as the camera vector (what the standard XRS uses: the
+// game's vectors as they are; no camera model).
+// LCJ header: [0..8] R (row major), [9..11] T, [12] state ('CJOK' or 0), [13] pair (a of a -> a+1), [14] inliers, [15] valid points,
+// [16..18] inliers per pair, [19] lists, [20] ring count, [21] ring pushes, [22] lists without camera, [23] lists with camera,
+// [24..26] uses of pair 0/1/2, [27] magic 'LTCJ'.
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "lt_common.glsl"
+layout(local_size_x = 32) in;
+layout(binding = 0) uniform texture2D mvt;   // game vectors (N+1 -> N, texels of EW)
+layout(binding = 1) uniform texture2D dpt;   // game depth of N+1 (inverted Z)
+layout(std430, binding = 2) readonly buffer EXTB { uint e[]; } ext;
+layout(std430, binding = 3) buffer LCJ { uint r[]; } cj;
+layout(std430, binding = 4) readonly buffer UIB { uint w[]; } ui;
+#define CJ_OK 0x434A4F4Bu
+const float FK = 0.5208;
+shared float ring[64];
+shared uint cnt[4], nr;
+float rf(int c, int i) { return ring[c * 16 + i]; }
+bool valid16(float v[16]) {
+	vec3 r = vec3(v[0], v[1], v[2]), f = vec3(v[4], v[5], v[6]), u = vec3(v[8], v[9], v[10]), p = vec3(v[12], v[13], v[14]);
+	return abs(dot(r, r) - 1.0) < 0.01 && abs(dot(f, f) - 1.0) < 0.01 && abs(dot(u, u) - 1.0) < 0.01 && abs(dot(r, f)) < 0.01 && all(lessThan(abs(p), vec3(1e5)));
+}
+mat3 camM(int c) { return transpose(mat3(vec3(rf(c, 0), rf(c, 1), rf(c, 2)), -vec3(rf(c, 8), rf(c, 9), rf(c, 10)), vec3(rf(c, 4), rf(c, 5), rf(c, 6)))); }
+vec3 camP(int c) { uint w = floatBitsToUint(rf(c, 15)); return vec3(rf(c, 12), rf(c, 13), rf(c, 14)) + 32.0 * vec3(float(int(w << 16) >> 16), float(int(w) >> 16), 0.0); }
+void pairRT(int a, out mat3 R, out vec3 T) { mat3 Ma = camM(a), Mb = camM(a + 1); R = Mb * transpose(Ma); T = Mb * (camP(a) - camP(a + 1)) / 0.05; }
+// camera vector (Q px, same direction as the game vector) of Q pixel q with depth Z
+vec2 camvec(mat3 R, vec3 T, vec2 q, float Z) {
+	float fr = FK * float(QS.x); vec2 xy = (q + 0.5 - vec2(QS) * 0.5) / fr; bool sky = !(Z > 0.0);
+	vec3 P = vec3(xy, 1.0) / (sky ? 1.0 : Z), Q = R * P + (sky ? vec3(0.0) : T);
+	return Q.z > 1e-6 ? fr * (Q.xy / Q.z - xy) : vec2(1e9);
+}
+void main() {
+	int tid = int(gl_LocalInvocationIndex);
+	if (tid == 0) {   // ring: before the gate, so that it follows every list
+		if (cj.r[27] != 0x4C54434Au) { for (int i = 0; i < 96; i++) cj.r[i] = 0u; cj.r[27] = 0x4C54434Au; }
+		float v[16]; bool same = cj.r[20] > 0u; for (int i = 0; i < 16; i++) { v[i] = uintBitsToFloat(ui.w[256 + i]); if (ui.w[256 + i] != cj.r[32 + i]) same = false; }
+		if (valid16(v) && !same) { for (int i = 63; i >= 16; i--) cj.r[32 + i] = cj.r[16 + i]; for (int i = 0; i < 16; i++) cj.r[32 + i] = ui.w[256 + i];
+			cj.r[20] = min(cj.r[20] + 1u, 4u); cj.r[21]++; }
+		for (int i = 0; i < 64; i++) ring[i] = uintBitsToFloat(cj.r[32 + i]);
+		nr = cj.r[20]; for (int i = 0; i < 4; i++) cnt[i] = 0u;
+	}
+	barrier();
+	if (ui.w[408] == 0u || ui.w[407] != 4u) return;   // the gate (uniform)
+	vec2 RS = LT_RS(ext); float MV2Q = LT_MV2Q;
+	mat3 R[3]; vec3 T[3]; bool ok[3];
+	for (int c = 0; c < 3; c++) { ok[c] = int(nr) >= c + 2; R[c] = mat3(1.0); T[c] = vec3(0.0); if (ok[c]) pairRT(c, R[c], T[c]); }
+	uint nin[3] = uint[3](0u, 0u, 0u), nv = 0u;
+	for (int s = 0; s < 8; s++) {   // 256 points: 16 x 16 grid inside 8% margins
+		int i = tid + 32 * s; vec2 q = floor(vec2(0.08 * 960.0, 0.08 * 540.0) + (vec2(i % 16, i / 16) + 0.5) / 16.0 * vec2(0.84 * 960.0, 0.84 * 540.0));
+		ivec2 tx = clamp(ivec2(floor(q * RS / vec2(QS))), ivec2(0), ivec2(RS) - 1);
+		vec2 V = texelFetch(mvt, tx, 0).xy * MV2Q; float Z = texelFetch(dpt, tx, 0).x;
+		if (any(isnan(V)) || any(greaterThan(abs(V), vec2(2000.0)))) continue;
+		nv++; float tol = 1.5 + 0.05 * length(V);
+		for (int c = 0; c < 3; c++) if (ok[c] && length(camvec(R[c], T[c], q, Z) - V) < tol) nin[c]++;
+	}
+	atomicAdd(cnt[3], nv); for (int c = 0; c < 3; c++) atomicAdd(cnt[c], nin[c]);
+	barrier();
+	if (tid == 0) {
+		int b = -1; uint bn = 0u; const int ORD[3] = int[3](1, 0, 2);   // ties: the expected pair (1 -> 2, as on rb32) first
+		for (int j = 0; j < 3; j++) { int c = ORD[j]; if (ok[c] && cnt[c] > bn) { bn = cnt[c]; b = c; } }
+		bool use = b >= 0 && cnt[3] >= 64u && float(bn) >= 0.5 * float(cnt[3]);
+		if (use) { for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) cj.r[3 * i + j] = floatBitsToUint(R[b][j][i]);
+			cj.r[9] = floatBitsToUint(T[b].x); cj.r[10] = floatBitsToUint(T[b].y); cj.r[11] = floatBitsToUint(T[b].z); }
+		cj.r[12] = use ? CJ_OK : 0u; cj.r[13] = uint(b); cj.r[14] = bn; cj.r[15] = cnt[3];
+		cj.r[16] = cnt[0]; cj.r[17] = cnt[1]; cj.r[18] = cnt[2]; cj.r[19]++;
+		if (use) { cj.r[23]++; cj.r[24 + b]++; } else cj.r[22]++;
+	}
+}

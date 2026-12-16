@@ -1,0 +1,15 @@
+// Clears an R32_UINT image and resets the SPD counter buffer. The FSR 3 optical flow expects some images to be
+// cleared every frame, and this pipeline only runs compute passes.
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, r32ui) uniform writeonly uimage2D img;
+layout(std430, binding = 1) buffer CNT { uint c[4]; } cnt;
+void main() {
+	ivec2 o = ivec2(gl_GlobalInvocationID.xy);
+	// Reset the SPD counter; a garbage frame count in c[1] becomes 100 (the optical flow is used once it passes 10)
+	if (o == ivec2(0, 0)) { cnt.c[0] = 0u; if (cnt.c[1] > 1000000u) cnt.c[1] = 100u; }
+	if (any(greaterThanEqual(o, imageSize(img)))) return;
+	imageStore(img, o, uvec4(0u));
+}

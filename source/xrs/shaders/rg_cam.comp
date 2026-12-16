@@ -1,0 +1,107 @@
+// Camera motion estimate. One 256-thread group fits a 6-parameter camera motion (rotation + translation) to the
+// game's motion vectors and depth, sampled every 10 px of the 960x540 grid (HUD and borders excluded), with
+// iteratively reweighted Gauss-Newton (ITN iterations). Also writes the RGB header and the moving flags [16..31].
+// Inputs: motion vectors, depth, HUD mask, EXTB. Output: RGB buffer.
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#include "rg_common.glsl"
+#ifndef ITN
+#define ITN 4
+#endif
+layout(local_size_x = 256) in;
+layout(binding = 0) uniform texture2D mvt;
+layout(binding = 1) uniform texture2D dpt;
+layout(binding = 2) uniform texture2D hdt;   // 240x135 HUD mask: r = HUD nearby
+layout(std430, binding = 3) readonly buffer EXTB { uint e[]; } ext;
+layout(std430, binding = 4) buffer RGB { uint r[]; } rg;
+shared float part[128 * 27];
+shared float red[27];
+shared float qs[6];
+const float ITS[8] = float[8](PXS(4.0), PXS(4.0), PXS(2.0), PXS(1.5), PXS(1.0), PXS(1.0), PXS(1.0), PXS(1.0));   // residual scale per iteration (px)
+void main() {
+	int tid = int(gl_LocalInvocationIndex);
+	bool rig = ext.e[40] != 0x4C505A31u || uintBitsToFloat(ext.e[44]) >= 0.5;   // rigid pass enabled
+	bool on = rig || (ext.e[40] == 0x4C505A31u && uintBitsToFloat(ext.e[100]) >= 0.5);   // detector on (rigid pass or layer option)
+	float f = float(QW / 2) / tan(radians(48.0));   // focal length on the 960 grid
+	int RW = max(int(ext.e[0]), 1), RH = max(int(ext.e[1]), 1);
+	// Header: focal length, counts, flags, camera parameters and the scene-cut counters
+	if (tid == 0) { rg.r[6] = floatBitsToUint(f); rg.r[7] = 0u; rg.r[8] = rig ? 1u : 0u; rg.r[12] = on ? 1u : 0u; rg.r[9] = 0u; for (int a = 0; a < 6; a++) rg.r[a] = 0u; rg.r[65520] = 0u; rg.r[65521] = 0u; }
+	// 4x4 grid of screen points: 1 where the game vector is longer than 6 px
+	if (tid < 16) {
+		vec2 s = vec2(RW, RH) / OS; float k = float(RW) / float(pc.EW);
+		vec2 q = vec2(float(tid & 3) * 0.2 + 0.2, float(tid >> 2) * 0.2 + 0.2) * OS;
+		ivec2 p = clamp(ivec2(round((q + 0.5) * s - 0.5)), ivec2(1), ivec2(max(RW - 2, 1), max(RH - 2, 1)));
+		rg.r[16 + tid] = length(texelFetch(mvt, p, 0).xy * k / s) > PXS(6.0) ? 1u : 0u;
+	}
+	if (!on) return;   // uniform for the whole group
+	// Sample points go to the PT area of RGB: (P.xyz, V.xy, type), type 1 = geometry, 2 = sky, 0 = unused
+	for (int i = tid; i < NPT; i += 256) {
+		float tp = 0.0; vec3 P = vec3(0.0, 0.0, 1.0); vec2 V = vec2(0.0);
+		ivec2 q = PTQ(i);
+		if (q.x >= OPX(20) && q.x < QW - OPX(20) && q.y >= OPX(20) && q.y < QH - OPX(20) && texelFetch(hdt, clamp(q / 4, ivec2(0), ivec2(OQ16W - 1, OQ16H - 1)), 0).r <= 0.5) {
+			ivec2 tx = clamp(ivec2(floor(vec2(q) * vec2(RW, RH) / vec2(QW, QH))), ivec2(0), ivec2(RW - 1, RH - 1));
+			V = texelFetch(mvt, tx, 0).xy * (float(OQ4W) / float(pc.EW)); float Z = texelFetch(dpt, tx, 0).x;
+			float x = (float(q.x) + 0.5 - float(OQ4W / 2)) / f, y = (float(q.y) + 0.5 - float(OQ4H / 2)) / f; bool sky = Z <= 0.0;
+			P = vec3(x, y, 1.0) / (sky ? 1e-6 : Z); tp = sky ? 2.0 : 1.0;
+		}
+		float v[6] = float[6](P.x, P.y, P.z, V.x, V.y, tp);
+		for (int a = 0; a < 6; a++) rg.r[PT + 6 * i + a] = floatBitsToUint(v[a]);
+	}
+	memoryBarrierBuffer();
+	if (tid < 6) qs[tid] = 0.0;
+	barrier();
+	// Gauss-Newton: every iteration accumulates the 6x6 normal equations (21 + 6 sums); thread 0 solves them
+	for (int IT = 0; IT <= ITN; IT++) {
+		if (IT > 0) {
+			if (tid == 0) {
+				// Diagonal scaling, then Gauss-Jordan elimination with partial pivoting
+				float A[6][7]; int n = 0;
+				for (int a = 0; a < 6; a++) for (int b = a; b < 6; b++) { A[a][b] = red[n]; A[b][a] = red[n]; n++; }
+				float D[6]; for (int a = 0; a < 6; a++) D[a] = 1.0 / sqrt(max(A[a][a], 1e-30));
+				for (int a = 0; a < 6; a++) { for (int b = 0; b < 6; b++) A[a][b] *= D[a] * D[b]; A[a][a] += 1e-6; A[a][6] = -red[21 + a] * D[a]; }
+				for (int col = 0; col < 6; col++) {
+					int pv = col; for (int rr = col + 1; rr < 6; rr++) if (abs(A[rr][col]) > abs(A[pv][col])) pv = rr;
+					for (int k = 0; k < 7; k++) { float tmp = A[col][k]; A[col][k] = A[pv][k]; A[pv][k] = tmp; }
+					float d = A[col][col]; if (abs(d) < 1e-20) d = 1e-20;
+					for (int rr = 0; rr < 6; rr++) if (rr != col) { float m = A[rr][col] / d; for (int k = col; k < 7; k++) A[rr][k] -= m * A[col][k]; }
+				}
+				for (int a = 0; a < 6; a++) qs[a] += A[a][6] / (abs(A[a][a]) < 1e-20 ? 1e-20 : A[a][a]) * D[a];
+			}
+			barrier();
+		}
+		if (IT == ITN) break;
+		float c = ITS[IT];
+		vec3 w = vec3(qs[0], qs[1], qs[2]), t = vec3(qs[3], qs[4], qs[5]);
+		float acc[27]; for (int a = 0; a < 27; a++) acc[a] = 0.0;
+		for (int i = tid; i < NPT; i += 256) {
+			float tp = uintBitsToFloat(rg.r[PT + 6 * i + 5]);
+			if (tp > 0.5) {
+				vec3 P = vec3(uintBitsToFloat(rg.r[PT + 6 * i]), uintBitsToFloat(rg.r[PT + 6 * i + 1]), uintBitsToFloat(rg.r[PT + 6 * i + 2])); vec2 V = vec2(uintBitsToFloat(rg.r[PT + 6 * i + 3]), uintBitsToFloat(rg.r[PT + 6 * i + 4]));
+				bool sky = tp > 1.5; float x = P.x / P.z, y = P.y / P.z;
+				vec3 RP = rotv(w, P), Q = RP + (sky ? vec3(0.0) : t);
+				vec2 res = vec2(f * Q.x / Q.z - f * x, f * Q.y / Q.z - f * y) - V;
+				float e = length(res);
+				float wt = c >= PXS(4.0) ? 1.0 / max(1.0, e / c) : (e < c ? (1.0 - (e / c) * (e / c)) * (1.0 - (e / c) * (e / c)) : 0.0);   // soft weight at large scales, biweight at small ones
+				if (wt > 0.0) {
+					vec3 du = f * vec3(1.0 / Q.z, 0.0, -Q.x / (Q.z * Q.z)), dv = f * vec3(0.0, 1.0 / Q.z, -Q.y / (Q.z * Q.z));
+					float Ju[6], Jv[6];
+					for (int a = 0; a < 3; a++) { vec3 ea = vec3(a == 0, a == 1, a == 2); vec3 dQ = cross(ea, RP); Ju[a] = dot(du, dQ); Jv[a] = dot(dv, dQ); Ju[3 + a] = sky ? 0.0 : du[a]; Jv[3 + a] = sky ? 0.0 : dv[a]; }
+					int n = 0;
+					for (int a = 0; a < 6; a++) for (int b = a; b < 6; b++) { acc[n] += wt * (Ju[a] * Ju[b] + Jv[a] * Jv[b]); n++; }
+					for (int a = 0; a < 6; a++) acc[21 + a] += wt * (Ju[a] * res.x + Jv[a] * res.y);
+				}
+			}
+		}
+		// Reduce the 27 sums: per subgroup, then across subgroups
+		int sg = int(gl_SubgroupID), ns = int(gl_NumSubgroups);
+		for (int a = 0; a < 27; a++) { float s = subgroupAdd(acc[a]); if (subgroupElect()) part[sg * 27 + a] = s; }
+		barrier();
+		if (tid < 27) { float s = 0.0; for (int k = 0; k < ns; k++) s += part[k * 27 + tid]; red[tid] = s; }
+		barrier();
+	}
+	if (tid < 6) rg.r[tid] = floatBitsToUint(qs[tid]);
+}

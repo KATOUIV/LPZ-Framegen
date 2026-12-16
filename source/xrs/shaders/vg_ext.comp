@@ -1,0 +1,41 @@
+// Measures the area the game rendered this frame (dynamic resolution) and gathers per-frame counters:
+// depth pixels that changed since the previous frame, moving pixels and invalid motion vectors.
+// Inputs: motion vectors, depth, previous depth, alternate depth candidate. Output: EXTB words 0..15.
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common.glsl"
+layout(binding = 0) uniform texture2D mvt;
+layout(binding = 1) uniform texture2D dpt;
+layout(binding = 2) uniform texture2D pdt;   // depth of the previous frame (our copy)
+layout(binding = 3) uniform texture2D dp2;   // the other depth candidate
+layout(std430, binding = 4) buffer EXTB { uint e[]; } ext;
+void main() {
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	if (int(gl_WorkGroupID.x * gl_WorkGroupSize.x) >= pc.EW || int(gl_WorkGroupID.y * gl_WorkGroupSize.y) >= pc.EH) return;   // whole group outside the texture
+	bool act = false, chg = false, mov = false, nz1 = false, nz2 = false, bad = false;
+	if (p.x < pc.EW && p.y < pc.EH) {
+		// Counters are sampled on one pixel in 16
+		float d = texelFetch(dpt, p, 0).x;
+		act = any(notEqual(texelFetch(mvt, p, 0).xy, vec2(0.0))) || d != 0.0;
+		chg = (p.x & 3) == 0 && (p.y & 3) == 0 && d != texelFetch(pdt, p, 0).x;
+		mov = (p.x & 3) == 0 && (p.y & 3) == 0 && length(texelFetch(mvt, p, 0).xy) > 1.0;   // scene is moving
+		nz1 = (p.x & 3) == 0 && (p.y & 3) == 0 && d != 0.0;   // depth has content
+		nz2 = (p.x & 3) == 0 && (p.y & 3) == 0 && texelFetch(dp2, p, 0).x != 0.0;
+		// Invalid vector: NaN/Inf or longer than the texture (the game may reuse that memory)
+		{ vec2 v = texelFetch(mvt, p, 0).xy; bad = (p.x & 3) == 0 && (p.y & 3) == 0 && (any(isnan(v)) || any(isinf(v)) || max(abs(v.x), abs(v.y)) > float(pc.EW)); }
+	}
+	// Invalid-vector report: e[8] count of the -10000 marker, e[9]/e[10] and e[11]/e[13] extents in x and y,
+	// e[14]/e[15] one sample value
+	{ vec2 v = bad ? texelFetch(mvt, p, 0).xy : vec2(0.0); bool mk = bad && (v.x == -10000.0 || v.y == -10000.0);
+	  uint a8 = subgroupAdd(mk ? 1u : 0u), x1 = subgroupMax(bad ? uint(p.x + 1) : 0u), x0 = subgroupMax(bad ? uint(pc.EW - p.x) : 0u), y1 = subgroupMax(bad ? uint(p.y + 1) : 0u), y0 = subgroupMax(bad ? uint(pc.EH - p.y) : 0u);
+	  if (subgroupElect() && x1 > 0u) { if (a8 > 0u) atomicAdd(ext.e[8], a8); atomicMax(ext.e[9], x1); atomicMax(ext.e[10], x0); atomicMax(ext.e[11], y1); atomicMax(ext.e[13], y0); }
+	  if (bad && (p.x & 252) == 0 && (p.y & 252) == 0) { ext.e[14] = floatBitsToUint(v.x); ext.e[15] = floatBitsToUint(v.y); } }
+	// One atomic per subgroup: e[0]/e[1] rendered size, e[2] changed depth, e[3] moving, e[4]/e[5] non-zero depth
+	// (each candidate), e[6] invalid vectors
+	uint mx = subgroupMax(act ? uint(p.x + 1) : 0u), my = subgroupMax(act ? uint(p.y + 1) : 0u);
+	uint nc = subgroupAdd(chg ? 1u : 0u), nm = subgroupAdd(mov ? 1u : 0u), n1 = subgroupAdd(nz1 ? 1u : 0u), n2 = subgroupAdd(nz2 ? 1u : 0u), nb = subgroupAdd(bad ? 1u : 0u);
+	if (subgroupElect()) { if (mx > 0u) atomicMax(ext.e[0], mx); if (my > 0u) atomicMax(ext.e[1], my); if (nc > 0u) atomicAdd(ext.e[2], nc); if (nm > 0u) atomicAdd(ext.e[3], nm); if (n1 > 0u) atomicAdd(ext.e[4], n1); if (n2 > 0u) atomicAdd(ext.e[5], n2); if (nb > 0u) atomicAdd(ext.e[6], nb); }
+}

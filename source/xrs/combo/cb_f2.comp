@@ -1,0 +1,67 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// LPZ 2.x COMBO (TEST78) - fim da mascara num passe so (era cb_m ST3+ST4, 4 passes): carro proprio dilata 9x9, fantasma fora do que
+// anda, gauss sigma 1,5 (9 taps) separavel; w = max(gauss(fant | prop), gauss(parado)), 1 em personagem | hud | parado. Blocos 16x16 + borda 8.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0) uniform texture2D tP;
+layout(binding = 1, r8) uniform writeonly image2D oW;
+layout(std430, binding = 2) buffer EXTB { uint e[]; } ext;   // (RC9) EXT[222..226] += pixels with w >= 0.5 per part, EXT[227] += frames (host reads and zeroes)
+shared uint cnt[5];
+// (RC9) combo_hud (EXT[221] bit 64): fixed HUD zones in 4K px (top-left bars, top-right money/weapon, bottom-left minimap with
+// compass and edge icons, margin included) come from the XRS path; feathered 16 px. Everywhere else the flow result.
+float hudz(vec2 p) {
+	vec4 R[3] = vec4[](vec4(0.0, 0.0, 900.0, 260.0), vec4(2900.0, 0.0, 3840.0, 330.0), vec4(0.0, 1560.0, 900.0, 2160.0));
+	float z = 0.0;
+	for (int i = 0; i < 3; i++) { vec2 d = max(max(R[i].xy - p, p - R[i].zw), vec2(0.0)); z = max(z, 1.0 - smoothstep(0.0, 16.0, length(d))); }
+	return z;
+}
+const ivec2 Q = ivec2(960, 540);
+const int T = 16, R = 8, S = T + 2 * R;
+shared uint b0[S * S], b1[S * S];
+shared float ga[S * S], gb[S * S];
+const float GS[5] = float[](0.26656, 0.21344, 0.10959, 0.03607, 0.00761);
+ivec2 O;
+int ix(ivec2 g) { ivec2 l = clamp(clamp(g, ivec2(0), Q - 1) - O, ivec2(0), ivec2(S - 1)); return l.y * S + l.x; }
+void main() {
+	O = ivec2(gl_WorkGroupID.xy) * T - R;
+	bool tg = (ext.e[221] >> 24) == 0xC0u, rc9 = tg && (ext.e[221] & 32u) == 0u;   // (RC9) new mask (combo_m without 32): the character edge is feathered (gauss, ~16 px at 4K), not a hard 1
+	if (gl_LocalInvocationIndex < 5u) cnt[gl_LocalInvocationIndex] = 0u;
+	for (int i = int(gl_LocalInvocationIndex); i < S * S; i += 256) {
+		ivec2 g = clamp(O + ivec2(i % S, i / S), ivec2(0), Q - 1); b0[i] = uint(texelFetch(tP, g, 0).r * 255.0 + 0.5); }
+	barrier();
+	for (int dir = 0; dir < 2; dir++) {   // par dilata r4
+		ivec2 E = dir == 0 ? ivec2(1, 0) : ivec2(0, 1);
+		for (int i = int(gl_LocalInvocationIndex); i < S * S; i += 256) { ivec2 g = O + ivec2(i % S, i / S);
+			uint c = dir == 0 ? b0[i] : b1[i], par = 0u;
+			for (int k = -4; k <= 4; k++) par |= ((dir == 0 ? b0[ix(g + k * E)] : b1[ix(g + k * E)]) >> 1) & 1u;
+			uint o = (c & ~2u) | (par << 1); if (dir == 0) b1[i] = o; else b0[i] = o; }
+		barrier();
+	}
+	// gauss horizontal de (fant & !anda) | prop e de parado
+	for (int i = int(gl_LocalInvocationIndex); i < S * S; i += 256) { ivec2 g = O + ivec2(i % S, i / S);
+		float x = 0.0, y = 0.0;
+		for (int k = -4; k <= 4; k++) { uint v = b0[ix(g + ivec2(k, 0))];
+			float fp = (((v >> 2) & 1u) == 1u && ((v >> 3) & 1u) == 0u) || ((v >> 1) & 1u) == 1u || (rc9 && (v & 1u) != 0u) ? 1.0 : 0.0;
+			x += GS[abs(k)] * fp; y += GS[abs(k)] * float((v >> 5) & 1u); }
+		ga[i] = x; gb[i] = y; }
+	barrier();
+	ivec2 l = ivec2(gl_LocalInvocationID.xy) + R, g = O + l;
+	bool inq = all(lessThan(g, Q));
+	if (inq) {
+		float x = 0.0, y = 0.0;
+		for (int k = -4; k <= 4; k++) { int j = ix(g + ivec2(0, k)); x += GS[abs(k)] * ga[j]; y += GS[abs(k)] * gb[j]; }
+		uint c = b0[l.y * S + l.x];
+		float w = max(x, y); if ((c & ((rc9 ? 0u : 1u) | 16u | 32u)) != 0u) w = 1.0;
+		// (RC10) driving = the flow everywhere, XRS only in the fixed HUD zones (combo_hud; without it the combo_m mask);
+		// on foot = XRS everywhere. EXT[228] = 1 - (on-foot weight), ramped by the host; a cleared EXT = on foot (all XRS).
+		if (tg && (ext.e[221] & 64u) != 0u) w = max(w, hudz(4.0 * vec2(g) + 2.0));   // (RC11) the zones ADD to the mask (RC9/RC10 replaced it: character, ghost fix and own car were dropped)
+		if (tg) w = mix(w, 1.0, 1.0 - clamp(uintBitsToFloat(ext.e[228]), 0.0, 1.0));   // (RC9) vehicle ramp, stored as 1 - w (a cleared EXT = full XRS): w 0 = pure Lossless + Guard
+		imageStore(oW, g, vec4(w));
+		if (w >= 0.5) {   // which part brought XRS here: character, own car, ghost, HUD, still-by-colour (first match)
+			uint b = (c & 1u) != 0u ? 0u : (c & 16u) != 0u ? 3u : (c & 32u) != 0u ? 4u : (c & 2u) != 0u ? 1u : (c & 4u) != 0u ? 2u : 3u;   // 3 also = fixed HUD zone
+			atomicAdd(cnt[b], 1u); }
+	}
+	barrier();
+	if (gl_LocalInvocationIndex < 5u && cnt[gl_LocalInvocationIndex] > 0u) atomicAdd(ext.e[222u + gl_LocalInvocationIndex], cnt[gl_LocalInvocationIndex]);
+	if (gl_LocalInvocationIndex == 0u && gl_WorkGroupID.x == 0u && gl_WorkGroupID.y == 0u) atomicAdd(ext.e[227], 1u);
+}

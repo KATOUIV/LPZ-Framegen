@@ -1,0 +1,29 @@
+// Car mask at the generated frame (960x540). Car k covers p when the pixel at p - vm/2 in the current frame moves,
+// belongs to a tile of the car's component and has a depth within 12% of the car's depth.
+// Inputs: VQ, RGB (car table). Output: MQ = (car id / 255, 1 if car).
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "rg_common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D vq;
+layout(std430, binding = 1) readonly buffer RGB { uint r[]; } rg;
+layout(binding = 2, rgba8) uniform writeonly image2D mq;
+void main() {
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	if (p.x >= QW || p.y >= QH) return;
+	int n = int(rg.r[7]);
+	if (n == 0) return;
+	int id = 0;
+	for (int k = 0; k < n && id == 0; k++) {
+		int o = CB + 16 * k; vec2 vm = vec2(uintBitsToFloat(rg.r[o]), uintBitsToFloat(rg.r[o + 1])); float zc = uintBitsToFloat(rg.r[o + 2]);
+		vec4 bx = vec4(uintBitsToFloat(rg.r[o + 7]), uintBitsToFloat(rg.r[o + 8]), uintBitsToFloat(rg.r[o + 9]), uintBitsToFloat(rg.r[o + 10]));
+		ivec2 q = ivec2(round(vec2(p) - 0.5 * vm));
+		if (q.x < int(bx.x) || q.y < int(bx.y) || q.x > int(bx.z) || q.y > int(bx.w)) continue;
+		if (rg.r[TL + (q.y / 8) * TW + q.x / 8] != rg.r[o + 11]) continue;
+		vec4 a = texelFetch(vq, q, 0);
+		if (a.w > 0.5 && a.z < zc * 1.12 && a.z > zc / 1.12) id = k + 1;
+	}
+	imageStore(mq, p, vec4(float(id) / 255.0, id > 0 ? 1.0 : 0.0, 0.0, 0.0));
+}

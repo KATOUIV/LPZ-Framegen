@@ -1,0 +1,51 @@
+// Backlight zone map (240x135, one cell = 16x16 px of the 4K frame): a blown-out highlight in either frame,
+// something close to the camera and sky nearby, sampled 5x5 every 12 px. rg_sol reads the map with bilinear filtering.
+// Inputs: previous/current frame, depth, EXTB, RGB (scene-cut counters). Output: zone map.
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+// (TEST94) output size: same macros as lpz_out.glsl (this file has no includes; 4K defaults = today's code)
+#ifndef OUT_W
+#define OUT_W 3840
+#define OUT_H 2160
+#endif
+#define OQ16W (OUT_W / 16)
+#define OQ16H ((OUT_H + 15) / 16)
+// (RC3) lengths/areas in 4K pixels at the smaller outputs: same macros as lpz_out.glsl
+#if OUT_W == 3840
+#define PXS(x) (x)
+#define PXI(x) (x)
+#define PXA(x) (x)
+#else
+#define PXS(x) ((x) * (float(OUT_W) / 3840.0))
+#define PXI(x) (((x) * OUT_W + 1920) / 3840)
+#define PXA(x) ((((x) * OUT_W) / 3840) * OUT_W / 3840)
+#endif
+layout(binding = 0) uniform texture2D prevt;
+layout(binding = 1) uniform texture2D curt;
+layout(binding = 2) uniform texture2D dpt;
+layout(std430, binding = 3) readonly buffer EXTB { uint e[]; } ext;
+layout(binding = 4, r32f) uniform writeonly image2D zs;
+layout(std430, binding = 5) readonly buffer RGB { uint r[]; } rg;
+// (RC9) player box (key prota): EXT[218] = x0 | y0 << 16, EXT[219] = x1 | y1 << 16 (output px), EXT[220] = tag 'PROT'. No backlight zone in it.
+bool pbox(vec2 p) { return ext.e[220] == 0x50524F54u && p.x >= float(ext.e[218] & 0xffffu) && p.y >= float(ext.e[218] >> 16u) && p.x < float(ext.e[219] & 0xffffu) && p.y < float(ext.e[219] >> 16u); }
+float lu(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+void main() {
+	ivec2 i = ivec2(gl_GlobalInvocationID.xy);   // scene-cut counters (written by rg_fshz)
+	if (i.x >= OQ16W || i.y >= OQ16H) return;
+	float K = ext.e[40] == 0x4C505A31u ? uintBitsToFloat(ext.e[50]) : 0.0;
+	bool corte = ext.e[40] == 0x4C505A31u && uintBitsToFloat(ext.e[57]) >= 0.5 && (float(rg.r[65520]) > 0.20 * float(OQ16W * OQ16H) || float(rg.r[65521]) > 0.14 * 1000.0 * float(OQ16W * OQ16H));   // backlight strength (0 = off)
+	if (!(K > 0.0) || corte || pbox(vec2(i * 16 + 8))) { imageStore(zs, i, vec4(0.0)); return; }   // (RC9) + player box   // scene cut detected
+	int RW = max(int(ext.e[0]), 1), RH = max(int(ext.e[1]), 1); vec2 s = vec2(RW, RH) / vec2(OUT_W, OUT_H);
+	if (ext.e[6] * 200u > uint(max(RW / 4, 1) * max(RH / 4, 1))) return;
+	ivec2 M = ivec2(OUT_W - 1, OUT_H - 1), MT = ivec2(RW - 1, RH - 1), c0 = i * 16 + 8;   // too many invalid vectors
+	float b = 0.0, zx = 0.0, zn = 1.0;
+	for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {
+		ivec2 q = clamp(c0 + ivec2(x, y) * PXI(12), ivec2(0), M);
+		b = max(b, max(lu(texelFetch(prevt, q, 0).rgb), lu(texelFetch(curt, q, 0).rgb)));
+		float z = texelFetch(dpt, clamp(ivec2((vec2(q) + 0.5) * s), ivec2(0), MT), 0).x; zx = max(zx, z); zn = min(zn, z);
+	}
+	imageStore(zs, i, vec4(smoothstep(0.93, 0.99, b) * smoothstep(0.004, 0.010, zx) * smoothstep(0.002, 0.0002, zn)));
+}

@@ -1,0 +1,37 @@
+// (TEST90 WP2, lwb2) = vg_sync_lwb + the sombra2 B channels of lwa2: when texel (0,0) of the input carries the frame mark
+// (a = 0), the weight a is cleaned (2x2 opening: no lone texels) and smoothed (3x3), and the caster's half vector (g, b) is
+// passed on (a texel without one takes it from the strongest neighbour). Without the mark: today's output (r, 0, 0, 1).
+// XRS Sync - shadow light: 5x5 Gaussian (1-4-6-4-1) of the mask from vg_sync_lwa, scaled by 1.5,
+// giving the per-block weight (240x135).
+// In: vg_sync_lwa output, UI. Out: rgba8 240x135 (r = weight).
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(binding = 0) uniform texture2D lwm;
+layout(std430, binding = 1) readonly buffer UIB { uint w[]; } ui;
+layout(binding = 2, rgba8) uniform writeonly image2D outw;
+void main() {
+	if ((ui.w[11] & 1u) != 0u) return;   // light mode: shadow passes off
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	if (p.x >= OQ16W + min(pc.EW, 0) || p.y >= OQ16H) return;
+	if (ui.w[408] == 0u || ui.w[407] != 4u) return;
+	const float K[5] = float[](1.0, 4.0, 6.0, 4.0, 1.0);
+	float a = 0.0;
+	for (int j = 0; j < 5; j++) for (int i = 0; i < 5; i++)
+		a += K[i] * K[j] * texelFetch(lwm, clamp(p + ivec2(i - 2, j - 2), ivec2(0), ivec2(OQ16W - 1, OQ16H - 1)), 0).r;
+	float r0 = clamp(a / 256.0 * 1.5, 0.0, 1.0);
+	if (texelFetch(lwm, ivec2(0), 0).a > 0.5) { imageStore(outw, p, vec4(r0, 0.0, 0.0, 1.0)); return; }   // uniform: no caster path this frame
+	// ---- sombra2 B: w[j][i] = weight at p + (i - 2, j - 2); outside the image = 0
+	float w[25]; vec4 ce = texelFetch(lwm, p, 0); vec2 gb = ce.gb; float bw = ce.g > 0.0 ? 2.0 : -1.0;
+	for (int j = 0; j < 5; j++) for (int i = 0; i < 5; i++) { ivec2 q = p + ivec2(i - 2, j - 2);
+		bool in_ = q.x >= 0 && q.y >= 0 && q.x < OQ16W && q.y < OQ16H; vec4 t = texelFetch(lwm, clamp(q, ivec2(0), ivec2(OQ16W - 1, OQ16H - 1)), 0);
+		w[j * 5 + i] = in_ ? t.a : 0.0;
+		if (in_ && abs(i - 2) <= 1 && abs(j - 2) <= 1 && t.g > 0.0 && t.a > bw) { bw = t.a; gb = t.gb; } }
+	// 2x2 erosion e[j][i] at p + (i - 2, j - 2) for i, j in 0..3 (window q..q+1), 2x2 dilation, 3x3 mean
+	float er[16]; for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) er[j * 4 + i] = min(min(w[j * 5 + i], w[j * 5 + i + 1]), min(w[j * 5 + 5 + i], w[j * 5 + 5 + i + 1]));
+	float sm = 0.0; for (int j = 1; j < 4; j++) for (int i = 1; i < 4; i++) sm += max(max(er[(j - 1) * 4 + i - 1], er[(j - 1) * 4 + i]), max(er[j * 4 + i - 1], er[j * 4 + i]));
+	float wa = p == ivec2(0) ? 0.0 : min(sm / 9.0, 254.0 / 255.0);
+	imageStore(outw, p, vec4(r0, gb, wa));
+}

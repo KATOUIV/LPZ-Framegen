@@ -1,0 +1,19 @@
+// XRS Sync - saves this frame's depth at half resolution (nearest of each 2x2), so the next
+// frame's passes can use it as the depth of the previous frame.
+// In: depth (EW x EH). Out: r32f half-resolution depth.
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(binding = 0) uniform texture2D dpt;
+layout(binding = 1, r32f) uniform writeonly image2D outd;
+void main() {
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	int hw = (pc.EW + 1) / 2, hh = (pc.EH + 1) / 2;
+	if (p.x >= hw || p.y >= hh) return;
+	ivec2 q = p * 2, lim = ivec2(pc.EW - 1, pc.EH - 1);
+	float d = max(max(texelFetch(dpt, min(q, lim), 0).x, texelFetch(dpt, min(q + ivec2(1, 0), lim), 0).x),
+	              max(texelFetch(dpt, min(q + ivec2(0, 1), lim), 0).x, texelFetch(dpt, min(q + ivec2(1, 1), lim), 0).x));
+	imageStore(outd, p, vec4(d, 0.0, 0.0, 0.0));
+}

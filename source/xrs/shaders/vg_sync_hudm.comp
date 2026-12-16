@@ -1,0 +1,64 @@
+// XRS Sync - HUD map, 240x135 (one workgroup per 16x16 block of the 4K frame, 64 threads x 2x2 pixels).
+// r = the block contains game HUD; g = the HUD in the block moves with the world (world-space
+// icon/marker), so it can be interpolated like the scene.
+// In: prev/cur frames, motion vectors, game HUD layer, EXT, UI. Out: rgba8 240x135.
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(binding = 0) uniform sampler samp;
+layout(binding = 1) uniform texture2D prevt;   // previous frame (N)
+layout(binding = 2) uniform texture2D curt;   // current frame (N+1)
+layout(binding = 3) uniform texture2D mvt;   // motion vectors of N+1
+layout(binding = 4) uniform texture2D uit;   // game HUD layer
+#if OUT_W == 3840
+layout(std430, binding = 5) readonly buffer EXTB { uint e[]; } ext;
+#else
+layout(std430, binding = 5) buffer EXTB { uint e[]; } ext;   // (RC8) native: HUD zone counters + coarse map (EXT 201..214)
+#endif
+layout(std430, binding = 6) readonly buffer UIB { uint w[]; } ui;
+layout(binding = 7, rgba8) uniform writeonly image2D outm;
+const vec2 OS = vec2(OUT_W, OUT_H);
+// Per-thread results, reduced over the workgroup.
+shared uint acc[64];
+shared vec3 sv[64];
+float maxc(vec3 v) { return max(v.r, max(v.g, v.b)); }
+void main() {
+	ivec2 p = ivec2(gl_WorkGroupID.xy);
+	if (p.x >= OQ16W + min(pc.EW, 0) || p.y >= OQ16H) return;
+	if (ui.w[408] == 0u || ui.w[407] != 4u) return;
+	ivec2 l = ivec2(gl_LocalInvocationID.xy);
+	uint li = uint(l.x + 8 * l.y);
+	int RW = max(int(ext.e[0]), 1), RH = max(int(ext.e[1]), 1);
+	vec2 s = vec2(RW, RH) / OS; float k = float(RW) / float(max(pc.EW, 1));
+	ivec2 b = p * 16 + l * 2; uint h = 0u; vec3 a = vec3(0.0);
+	for (int j = 0; j < 4; j++) {
+		ivec2 o = min(b + ivec2(j & 1, j >> 1), ivec2(OUT_W - 1, OUT_H - 1));
+		vec4 u = UITF(o); float hu = max(u.a, maxc(u.rgb));
+		if (hu >= 0.02) h = 1u;
+		// On opaque HUD pixels: change at the same place vs change along the scene motion vector.
+		if (hu >= 0.5) {
+			ivec2 r = clamp(ivec2(round((vec2(o) + 0.5) * s - 0.5)), ivec2(1), ivec2(max(RW - 2, 1), max(RH - 2, 1)));
+			vec2 m = texelFetch(mvt, r, 0).xy * k / s;
+			vec3 c1 = texelFetch(curt, o, 0).rgb;
+			a += vec3(1.0, maxc(abs(c1 - texelFetch(prevt, o, 0).rgb)), maxc(abs(c1 - textureLod(sampler2D(prevt, samp), (vec2(o) + m + 0.5) / OS, 0.0).rgb)));
+		}
+	}
+	acc[li] = h; sv[li] = a;
+	barrier();
+	for (uint t = 32u; t > 0u; t >>= 1) { if (li < t) { acc[li] |= acc[li + t]; sv[li] += sv[li + t]; } barrier(); }
+	// World-anchored HUD: the pixels changed and the motion vector explains the change.
+	if (li == 0u) { vec3 A = sv[0]; bool mov = A.x >= 4.0 && A.y > 0.04 * A.x && A.z < 0.5 * A.y;
+		imageStore(outm, p, vec4(float(acc[0]), mov ? 1.0 : 0.0, 0.0, 1.0)); }
+#if OUT_W != 3840
+	// (RC8) native: which candidate is the real HUD layer? Blocks with HUD inside the HUD zones (4K design space: top-left
+	// bars, top-right money, bottom-left minimap) vs outside -> EXT 201 / 202; 24x14 map of blocks with HUD -> EXT 204..214.
+	// The injector zeroes them when it binds a candidate and reads them 5 s later.
+	if (li == 0u && acc[0] != 0u) { vec2 c4 = vec2(p * 16 + 8) * (3840.0 / float(OUT_W));
+		bool z = (c4.y < 260.0 && (c4.x < 560.0 || c4.x >= 3300.0)) || (c4.x < 720.0 && c4.y >= 1700.0);
+		atomicAdd(ext.e[z ? 201 : 202], 1u);
+		uint bit = uint(min(p.y * 14 / OQ16H, 13)) * 24u + uint(min(p.x * 24 / OQ16W, 23));
+		atomicOr(ext.e[204u + (bit >> 5u)], 1u << (bit & 31u)); }
+#endif
+}

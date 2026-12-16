@@ -1,0 +1,30 @@
+// XRS Sync - shadow light, step 3: robust light at 480x270 (2x2 average of the median) and the
+// plain 16x16 average light at 240x135.
+// In: vg_sync_rlm and vg_sync_rl4 outputs, UI. Out: rgba16f 480x270 (rgb = robust light of N, N+1,
+// generated; a = plain 8x8 light of the generated frame) and rgba16f 240x135.
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(binding = 0) uniform texture2D rlm;   // 3 x 10 bits
+layout(binding = 1) uniform texture2D rl4;   // 4x4 light (no median)
+layout(std430, binding = 2) readonly buffer UIB { uint w[]; } ui;
+layout(binding = 3, rgba16f) uniform writeonly image2D outl;
+layout(binding = 4, rgba16f) uniform writeonly image2D outl16;   // 16x16 light of N, N+1 and generated
+vec3 uk3(vec4 t) { uint u = packUnorm4x8(t); return vec3(uvec3(u, u >> 10, u >> 20) & 1023u) / 1023.0; }
+void main() {
+	if ((ui.w[11] & 1u) != 0u) return;   // light mode: shadow passes off
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	if (p.x >= OQ8W + min(pc.EW, 0) || p.y >= OQ8H) return;
+	if (ui.w[408] == 0u || ui.w[407] != 4u) return;
+	ivec2 b = p * 2;
+	vec3 a = uk3(texelFetch(rlm, b, 0)) + uk3(texelFetch(rlm, b + ivec2(1, 0), 0)) + uk3(texelFetch(rlm, b + ivec2(0, 1), 0)) + uk3(texelFetch(rlm, b + ivec2(1, 1), 0));
+	float lb = uk3(texelFetch(rl4, b, 0)).b + uk3(texelFetch(rl4, b + ivec2(1, 0), 0)).b + uk3(texelFetch(rl4, b + ivec2(0, 1), 0)).b + uk3(texelFetch(rl4, b + ivec2(1, 1), 0)).b;
+	imageStore(outl, p, vec4(a * 0.25, lb * 0.25));
+	if (((p.x | p.y) & 1) == 0 && p.x < OQ8W && p.y < OQ8H) {
+		ivec2 q = p * 2; vec3 s = vec3(0.0);
+		for (int j = 0; j < 16; j++) s += uk3(texelFetch(rl4, q + ivec2(j & 3, j >> 2), 0));
+		imageStore(outl16, p >> 1, vec4(s / 16.0, 1.0));
+	}
+}

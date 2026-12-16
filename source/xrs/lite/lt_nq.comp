@@ -1,0 +1,18 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "lt_common.glsl"
+// XRS Lite: N and N+1 reduced to the Q grid with the bench's filter (the capture's reccol: 1 sample per 4x4, top-left texel).
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D nt;    // N (previous real frame)
+layout(binding = 1) uniform texture2D n1t;   // N+1
+layout(binding = 2, rgba8) uniform writeonly image2D nq;
+layout(binding = 3, rgba8) uniform writeonly image2D n1q;
+layout(std430, binding = 4) readonly buffer UIB { uint w[]; } ui;
+void main() {
+	ivec2 q = ivec2(gl_GlobalInvocationID.xy); if (q.x >= QS.x || q.y >= QS.y) return;
+	LT_GATE(ui);
+	imageStore(nq, q, vec4(clamp(texelFetch(nt, q * 4, 0).rgb, 0.0, 1.0), 1.0));
+	imageStore(n1q, q, vec4(clamp(texelFetch(n1t, q * 4, 0).rgb, 0.0, 1.0), 1.0));
+}

@@ -1,0 +1,26 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "lt_common.glsl"
+// (TEST86-LITE) blocos 8x8 do Q onde o XRS tem que decidir (lt_gdec -DLT_TM): o peso w da mascara do combo (cb_f2) > 0 ou o que o XRS
+// sempre monta (lt_xforce), dilatado 1 bloco (o gmont le o DM bilinear e o decb tem raio 3: tudo dentro do bloco vizinho).
+// 1 grupo por bloco (120x68); bits em EXT[640 + t/32] (OR; o lt_dmw zera depois do gdec). Sem mascara a mais: so custo.
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D wt;   // W r8 960x540 (cb_f2)
+layout(std430, binding = 1) buffer EXTB { uint e[]; } ext;
+layout(std430, binding = 2) readonly buffer UIB { uint w[]; } ui;
+#include "lt_xmask.glsl"
+shared uint hit;
+void main() {
+	LT_GATE(ui);
+	if (gl_LocalInvocationIndex == 0u) hit = 0u;
+	barrier();
+	ivec2 g = ivec2(gl_WorkGroupID.xy), o = g * 8 - 8; uint h = 0u;
+	for (int j = int(gl_LocalInvocationIndex); j < 576; j += 64) { ivec2 q = o + ivec2(j % 24, j / 24);
+		if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, QS))) continue;
+		if (texelFetch(wt, q, 0).r > 0.0 || lt_xforce(q)) h = 1u; }
+	if (h != 0u) atomicOr(hit, 1u);
+	barrier();
+	if (gl_LocalInvocationIndex == 0u && hit != 0u) { uint t = uint(g.y) * 120u + uint(g.x); atomicOr(ext.e[640u + (t >> 5u)], 1u << (t & 31u)); }
+}

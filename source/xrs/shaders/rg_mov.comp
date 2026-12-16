@@ -1,0 +1,49 @@
+// Marks the pixels that move on their own (960x540) and accumulates per-tile statistics.
+// VQ = (vector, depth, moving); a pixel moves when its vector differs from the camera-induced one by more than 2 px.
+// Inputs: motion vectors, depth, HUD mask, EXTB, RGB (camera). Outputs: VQ image, TSB (TSN ints per 8x8 tile).
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "rg_common.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D mvt;
+layout(binding = 1) uniform texture2D dpt;
+layout(binding = 2) uniform texture2D hdt;
+layout(std430, binding = 3) readonly buffer EXTB { uint e[]; } ext;
+layout(std430, binding = 4) buffer RGB { uint r[]; } rg;
+layout(binding = 5, rgba16f) uniform writeonly image2D vq;
+layout(std430, binding = 6) writeonly buffer TSB { int s[]; } ts;
+shared int sa[TSF];
+void main() {
+	ivec2 q = ivec2(gl_GlobalInvocationID.xy); int tid = int(gl_LocalInvocationIndex); ivec2 lq = ivec2(gl_LocalInvocationID.xy);
+	int t = int(gl_WorkGroupID.y) * TW + int(gl_WorkGroupID.x);
+	if (rg.r[12] != 0u) {   // detector on (uniform for the whole dispatch)
+	if (tid < TSF) sa[tid] = (tid == T_X0 || tid == T_Y0) ? 9999 : (tid == T_X1 || tid == T_Y1) ? -1 : 0;
+	barrier();
+	if (q.x < QW && q.y < QH) {
+		int RW = max(int(ext.e[0]), 1), RH = max(int(ext.e[1]), 1);
+		ivec2 tx = clamp(ivec2(floor(vec2(q) * vec2(RW, RH) / vec2(QW, QH))), ivec2(0), ivec2(RW - 1, RH - 1));
+		vec2 V = texelFetch(mvt, tx, 0).xy * (float(OQ4W) / float(pc.EW)); float Z = texelFetch(dpt, tx, 0).x;
+		// Camera-induced vector C: reproject the pixel with the estimated camera motion
+		float f = uintBitsToFloat(rg.r[6]);
+		vec3 w = vec3(uintBitsToFloat(rg.r[0]), uintBitsToFloat(rg.r[1]), uintBitsToFloat(rg.r[2])), tt = vec3(uintBitsToFloat(rg.r[3]), uintBitsToFloat(rg.r[4]), uintBitsToFloat(rg.r[5]));
+		float x = (float(q.x) + 0.5 - float(OQ4W / 2)) / f, y = (float(q.y) + 0.5 - float(OQ4H / 2)) / f;
+		bool sky = Z <= 0.0; vec3 Q = rotv(w, vec3(x, y, 1.0) / (sky ? 1e-6 : Z)) + (sky ? vec3(0.0) : tt);
+		vec2 C = vec2(f * Q.x / Q.z - f * x, f * Q.y / Q.z - f * y);
+		bool hud = texelFetch(hdt, clamp(q / 4, ivec2(0), ivec2(OQ16W - 1, OQ16H - 1)), 0).r > 0.5;   // HUD blocks are skipped
+		bool anda = length(V - C) > PXS(2.0) && !(q.y >= QH * 11 / 20 && q.x >= QW / 4 && q.x < QW * 3 / 4) && !hud;   // the lower-centre region (player vehicle) is excluded
+		imageStore(vq, q, vec4(V, Z, anda ? 1.0 : 0.0));
+		vec2 Vh = unpackHalf2x16(packHalf2x16(V)); float Zh = unpackHalf2x16(packHalf2x16(vec2(Z))).x;   // values as stored in VQ (rgba16f)
+		ivec2 v8 = ivec2(round(Vh * 8.0));
+		if (anda) {
+			atomicAdd(sa[T_N], 1); atomicAdd(sa[T_Z], int(Zh * 4096.0)); atomicAdd(sa[T_VX], v8.x); atomicAdd(sa[T_VY], v8.y);
+			atomicAdd(sa[T_CX], int(round(C.x * 8.0))); atomicAdd(sa[T_CY], int(round(C.y * 8.0)));
+			ivec2 vc = clamp(v8, ivec2(-1000), ivec2(1000)); atomicAdd(sa[T_V2X], vc.x * vc.x / 16); atomicAdd(sa[T_V2Y], vc.y * vc.y / 16);
+			atomicMin(sa[T_X0], q.x); atomicMin(sa[T_Y0], q.y); atomicMax(sa[T_X1], q.x); atomicMax(sa[T_Y1], q.y);
+		} else { atomicAdd(sa[T_BN], 1); atomicAdd(sa[T_BX], v8.x); atomicAdd(sa[T_BY], v8.y); }
+	}
+	barrier();
+	if (tid < TSF) ts.s[t * TSN + tid] = sa[tid];
+	}
+}

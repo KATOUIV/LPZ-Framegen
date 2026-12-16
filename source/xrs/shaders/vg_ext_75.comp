@@ -1,0 +1,45 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common.glsl"
+// mede a area desenhada (resolucao dinamica): ate onde ha vetor ou profundidade
+// e conta quantos pixels de profundidade mudaram desde o quadro anterior (0 = o jogo nao desenhou a cena: menu/pausa)
+layout(binding = 0) uniform texture2D mvt;
+layout(binding = 1) uniform texture2D dpt;
+layout(binding = 2) uniform texture2D pdt;     // profundidade do quadro anterior (nossa copia)
+layout(binding = 3) uniform texture2D dp2;     // a OUTRA candidata a profundidade (o injetor fica com a que tem conteudo)
+layout(std430, binding = 4) buffer EXTB { uint e[]; } ext;
+// (75) ENXUGA: cada fio mede um bloco 4x4 (o grupo 8x8 cobre 32x32): o unico pixel do bloco com (x & 3) == 0 && (y & 3) == 0 e o canto,
+// entao as contagens (chg/mov/nz1/nz2/lixo) saem do canto e a area (act) do bloco inteiro. Mesmas contas inteiras, 16x menos
+// subgrupos -> 16x menos atomicas no EXTB (todas na mesma linha de cache). Mesmo despacho (480x270): grupos alem dos vetores saem logo.
+void main() {
+	if (int(gl_WorkGroupID.x * 32u) >= pc.EW || int(gl_WorkGroupID.y * 32u) >= pc.EH) return;   // grupo inteiro fora dos vetores (uniforme)
+	ivec2 b = ivec2(gl_WorkGroupID.xy) * 32 + ivec2(gl_LocalInvocationID.xy) * 4;
+	bool chg = false, mov = false, nz1 = false, nz2 = false, bad = false;
+	uint mxl = 0u, myl = 0u;
+	for (int j = 0; j < 16; j++) {
+		ivec2 p = b + ivec2(j & 3, j >> 2);
+		if (p.x < pc.EW && p.y < pc.EH) {
+			float d = texelFetch(dpt, p, 0).x;
+			bool act = any(notEqual(texelFetch(mvt, p, 0).xy, vec2(0.0))) || d != 0.0;
+			if (act) { mxl = max(mxl, uint(p.x + 1)); myl = max(myl, uint(p.y + 1)); }
+			if (j == 0) {   // o canto: (p.x & 3) == 0 && (p.y & 3) == 0
+				chg = d != texelFetch(pdt, p, 0).x;
+				mov = length(texelFetch(mvt, p, 0).xy) > 1.0;   // camera/cena se mexendo (pelos vetores)
+				nz1 = d != 0.0;                                 // profundidade com conteudo
+				nz2 = texelFetch(dp2, p, 0).x != 0.0;
+				// (49) VETORES COM LIXO: a memoria dos vetores e reaproveitada pelo jogo (50% no carro, HDR): NaN/Inf ou passo maior que a tela
+				{ vec2 v = texelFetch(mvt, p, 0).xy; bad = any(isnan(v)) || any(isinf(v)) || max(abs(v.x), abs(v.y)) > float(pc.EW); }
+			}
+		}
+	}
+	ivec2 p = b;   // o lixo so pode estar no canto
+	// (68) medida do lixo (por subgrupo, poucas atomicas): e[8] = lixo com -10000 exato, e[9]/e[10] = maior x+1 / maior (EW-x), e[11]/e[13] = maior y+1 / maior (EH-y), e[14]/e[15] = um valor de lixo (x, y)
+	{ vec2 v = bad ? texelFetch(mvt, p, 0).xy : vec2(0.0); bool mk = bad && (v.x == -10000.0 || v.y == -10000.0);
+	  uint a8 = subgroupAdd(mk ? 1u : 0u), x1 = subgroupMax(bad ? uint(p.x + 1) : 0u), x0 = subgroupMax(bad ? uint(pc.EW - p.x) : 0u), y1 = subgroupMax(bad ? uint(p.y + 1) : 0u), y0 = subgroupMax(bad ? uint(pc.EH - p.y) : 0u);
+	  if (subgroupElect() && x1 > 0u) { if (a8 > 0u) atomicAdd(ext.e[8], a8); atomicMax(ext.e[9], x1); atomicMax(ext.e[10], x0); atomicMax(ext.e[11], y1); atomicMax(ext.e[13], y0); }
+	  if (bad && (p.x & 252) == 0 && (p.y & 252) == 0) { ext.e[14] = floatBitsToUint(v.x); ext.e[15] = floatBitsToUint(v.y); } }
+	uint mx = subgroupMax(mxl), my = subgroupMax(myl);
+	uint nc = subgroupAdd(chg ? 1u : 0u), nm = subgroupAdd(mov ? 1u : 0u), n1 = subgroupAdd(nz1 ? 1u : 0u), n2 = subgroupAdd(nz2 ? 1u : 0u), nb = subgroupAdd(bad ? 1u : 0u);
+	if (subgroupElect()) { if (mx > 0u) atomicMax(ext.e[0], mx); if (my > 0u) atomicMax(ext.e[1], my); if (nc > 0u) atomicAdd(ext.e[2], nc); if (nm > 0u) atomicAdd(ext.e[3], nm); if (n1 > 0u) atomicAdd(ext.e[4], n1); if (n2 > 0u) atomicAdd(ext.e[5], n2); if (nb > 0u) atomicAdd(ext.e[6], nb); }
+}

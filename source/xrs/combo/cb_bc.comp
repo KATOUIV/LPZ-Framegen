@@ -1,0 +1,59 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// LPZ 2.x (TEST81) CAPTURA DA BANCADA - ultimo passe da lista do meio do XRS (so no pipe sem combo).
+// Com EXT[107] bit 2 ligado, grava K ciclos SEGUIDOS (EXT[108] = K, 1..3; EXT[109] = ciclos ja gravados, o ultimo grupo de cada
+// ciclo soma 1) num recorte do quadro, tudo LINEAR em buffers (sem tiling): o slot s vai na regiao s (espaco morto do pipe):
+//   +0      cabecalho (64 uint): 'LPZB', versao 1, slot, x0, y0, w, h (4K), nx0, ny0, nw, nh (resolucao do jogo), tamanho da
+//           textura de vetores (gw | gh << 16), tamanho da profundidade, offsets de cada bloco (bytes)
+//   +0x100  EXT inteiro do XRS (1024 uint: tamanho do jogo, camera/minimapa, chaves...)
+//   +0x2000 N, N+1, G (quadro gerado mostrado entre eles), HUD do jogo: w*h RGBA8 cada (byte 0 = R; HUD com o alfa no A)
+//   depois  vetores do jogo do N+1: nw*nh, 2 half (x, y) por pixel = RG16F cru; profundidade do N+1: nw*nh float32 cru
+// Recorte (pouca memoria livre: ~6 MiB por ciclo): 512x512 no 4K, centro em EXT[111] (x | y << 16); vetores/profundidade na
+// resolucao do jogo cobrindo o mesmo recorte (512 * RW / 3840, multiplo de 16).
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0) uniform texture2D prevt;   // N
+layout(binding = 1) uniform texture2D curt;    // N+1
+layout(binding = 2) uniform texture2D gent;    // quadro gerado (G) ja pronto
+layout(binding = 3) uniform texture2D mvt;     // vetores do jogo (do N+1)
+layout(binding = 4) uniform texture2D dpt;     // profundidade do jogo (do N+1)
+layout(binding = 5) uniform texture2D uit;     // HUD do jogo (do N+1)
+layout(std430, binding = 6) coherent buffer EXTB { uint e[]; } ext;
+layout(std430, binding = 7) writeonly buffer S0 { uint v[]; } s0;
+layout(std430, binding = 8) writeonly buffer S1 { uint v[]; } s1;
+layout(std430, binding = 9) writeonly buffer S2 { uint v[]; } s2;
+const int CW = 512;
+shared uint slot;
+void put(uint s, uint i, uint x) { if (s == 0u) s0.v[i] = x; else if (s == 1u) s1.v[i] = x; else s2.v[i] = x; }
+void main() {
+	uint t = gl_LocalInvocationIndex;
+	if ((ext.e[107] & 4u) == 0u) return;
+	if (t == 0u) slot = atomicAdd(ext.e[109], 0u);
+	barrier();
+	uint s = slot, K = min(ext.e[108], 3u);
+	if (s >= K) return;
+	ivec2 C = ivec2(int(ext.e[111] & 0xffffu), int(ext.e[111] >> 16u));
+	ivec2 o0 = clamp(C - CW / 2, ivec2(0), ivec2(3840 - CW, 2160 - CW));
+	ivec2 gs = textureSize(mvt, 0), ds = textureSize(dpt, 0);
+	int RW = max(int(ext.e[0]), 1), RH = max(int(ext.e[1]), 1);
+	int nw = min((CW * RW / 3840 + 15) & ~15, 512), nh = min((CW * RH / 2160 + 15) & ~15, 512);
+	ivec2 n0 = clamp(ivec2(o0 * ivec2(RW, RH) / ivec2(3840, 2160)), ivec2(0), max(gs - ivec2(nw, nh), ivec2(0)));
+	const uint P = uint(CW * CW), OC = 0x2000u / 4u, OV = OC + 4u * P, OD = OV + uint(nw * nh);
+	uint gi = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x, ng = gl_NumWorkGroups.x * gl_NumWorkGroups.y;
+	ivec2 l = ivec2(gl_WorkGroupID.xy) * 16 + ivec2(int(t & 15u), int(t >> 4u));   // 32x32 grupos = o recorte
+	if (all(lessThan(l, ivec2(CW)))) { ivec2 p = o0 + l; uint i = uint(l.y * CW + l.x);
+		put(s, OC + i, packUnorm4x8(vec4(clamp(texelFetch(prevt, p, 0).rgb, 0.0, 1.0), 1.0)));
+		put(s, OC + P + i, packUnorm4x8(vec4(clamp(texelFetch(curt, p, 0).rgb, 0.0, 1.0), 1.0)));
+		put(s, OC + 2u * P + i, packUnorm4x8(vec4(clamp(texelFetch(gent, p, 0).rgb, 0.0, 1.0), 1.0)));
+		put(s, OC + 3u * P + i, packUnorm4x8(clamp(texelFetch(uit, p, 0), 0.0, 1.0)));
+		if (l.x < nw && l.y < nh) { ivec2 q = n0 + l; uint j = uint(l.y * nw + l.x);
+			put(s, OV + j, all(lessThan(q, gs)) ? packHalf2x16(texelFetch(mvt, q, 0).xy) : 0u);
+			put(s, OD + j, all(lessThan(q, ds)) ? floatBitsToUint(texelFetch(dpt, q, 0).x) : 0u); } }
+	if (gi == 0u) {
+		for (uint k = t; k < 1024u; k += 256u) put(s, 64u + k, ext.e[k]);
+		if (t == 0u) { uint H[16] = uint[16](0x425A504Cu, 1u, s, uint(o0.x), uint(o0.y), uint(CW), uint(CW), uint(n0.x), uint(n0.y), uint(nw), uint(nh),
+				uint(gs.x) | uint(gs.y) << 16u, uint(ds.x) | uint(ds.y) << 16u, OC * 4u, OV * 4u, OD * 4u);
+			for (int k = 0; k < 16; k++) put(s, uint(k), H[k]); } }
+	memoryBarrierBuffer(); barrier();
+	if (t == 0u) { uint d = atomicAdd(ext.e[110], 1u);   // o ultimo grupo deste ciclo fecha o slot
+		if (d + 1u == ng) { ext.e[110] = 0u; memoryBarrierBuffer(); atomicAdd(ext.e[109], 1u); } }
+}

@@ -1,0 +1,49 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "lt_common.glsl"
+// XRS Lite A (bench lt_splat): one invocation per vector sample spreads its depth to the middle (k = .5, 2x2) and to N
+// (k = 1, 2x2) with atomicMax. Samples: 1 every ST x ST texels (ST = EW / 1152: 2 at 60%, the density of the bench).
+// (TEST86-LITE) same result, fewer global atomics: each group (8x8 samples) first takes the max in a 24x24 window of shared memory
+// around where its centre sample lands (one window for the middle, one for N), then writes each touched cell once to the buffer
+// (atomicMax is order-free: the buffer ends bit-identical). Targets outside the window go straight to the buffer, as before.
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D mvt;
+layout(binding = 1) uniform texture2D dpt;
+layout(std430, binding = 2) buffer ZB { uint z[]; } zb;
+layout(std430, binding = 3) readonly buffer EXTB { uint e[]; } ext;
+layout(std430, binding = 4) readonly buffer UIB { uint w[]; } ui;
+const int WS = 24;
+shared uint lz[2 * WS * WS];
+shared ivec2 org[2];
+void put(vec2 f, uint zv, int s) {
+	ivec2 b = ivec2(floor(f));
+	for (int j = 0; j < 4; j++) { ivec2 q = b + ivec2(j & 1, j >> 1);
+		if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, QS))) continue;
+		ivec2 l = q - org[s];
+		if (all(greaterThanEqual(l, ivec2(0))) && all(lessThan(l, ivec2(WS)))) atomicMax(lz[s * WS * WS + l.y * WS + l.x], zv);
+		else atomicMax(zb.z[(s == 0 ? 0 : NQP) + q.y * QS.x + q.x], zv); }
+}
+void main() {
+	LT_GATE(ui);
+	int ST = max(textureSize(mvt, 0).x / 1152, 1); ivec2 RG = ivec2(LT_RS(ext)) / ST;
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy); bool ok = p.x < RG.x && p.y < RG.y;
+	uint li = gl_LocalInvocationIndex;
+	for (uint j = li; j < uint(2 * WS * WS); j += 64u) lz[j] = 0u;
+	if (li == 27u) {   // centre sample (3, 3) of the group, clamped into the texture: only places the windows
+		ivec2 pcl = clamp(p, ivec2(0), max(RG - 1, ivec2(0)));
+		vec2 vc = texelFetch(mvt, pcl * ST, 0).xy * LT_MV2Q; if (any(isnan(vc)) || any(isinf(vc))) vc = vec2(0.0);
+		vec2 qc = (vec2(pcl) + 0.5) * vec2(QS) / vec2(max(RG, ivec2(1))) - 0.5;
+		org[0] = ivec2(floor(clamp(qc + 0.5 * vc, vec2(-1e5), vec2(1e5)))) - WS / 2 + 1;
+		org[1] = ivec2(floor(clamp(qc + vc, vec2(-1e5), vec2(1e5)))) - WS / 2 + 1; }
+	barrier();
+	if (ok) {
+		vec2 v = texelFetch(mvt, p * ST, 0).xy * LT_MV2Q; float z = texelFetch(dpt, p * ST, 0).x; uint zv = floatBitsToUint(max(z, 0.0)) | 1u;
+		vec2 q = (vec2(p) + 0.5) * vec2(QS) / vec2(RG) - 0.5;
+		put(q + 0.5 * v, zv, 0); put(q + v, zv, 1); }
+	barrier();
+	for (uint j = li; j < uint(2 * WS * WS); j += 64u) { uint zv = lz[j]; if (zv == 0u) continue;
+		int s = int(j) / (WS * WS), c = int(j) % (WS * WS); ivec2 q = org[s] + ivec2(c % WS, c / WS);   // inside QS: only in-range targets were put
+		atomicMax(zb.z[(s == 0 ? 0 : NQP) + q.y * QS.x + q.x], zv); }
+}

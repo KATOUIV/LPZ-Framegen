@@ -8,12 +8,31 @@ Frame generation injected into a PS5 game on a jailbroken **base PS5**: the game
 
 *v1.2, MihawkGen, Performance preset. Same 1.5 seconds on both sides, slowed down 4x. Right: 60 FPS with LPZ Framegen, as recorded by the console. Left: the same recording with every other frame left out, which is what 30 FPS looks like. Full-speed comparison of all four modes in the [v1.2 release](https://github.com/Lilpez/LPZ-Framegen/releases/tag/v1.2).*
 
-Built and tested against one title so far: **PPSA38500**. Two frame generators are available:
+Built and tested against one title so far: **PPSA38500**. Three frame generators are available:
 
+- **XRS (Beta)** (built in, the default): LPZ's own engine. It uses the game's motion vectors and depth to build the frame in between.
 - **MihawkGen** (built in, works for everyone): a small neural network that runs on the PS5's own GPU.
 - **Lossless** (optional): the frame generation from **Lossless Scaling**. LPZ does not include it. If you own Lossless Scaling, the [LPZ Lossless Builder](https://lilpez.github.io/LPZ-Framegen/builder/) turns your own copy into a file the PS5 can load ([how](#lossless-generator-optional)).
 
-On top of either one, **Guard** uses the game's own motion vectors and depth (in SDR) to fix what the generator gets wrong: the character's head and hair, subtitles copied by the generator, the dark band at the screen edge, and text that smears when it moves.
+On top of MihawkGen and Lossless, **Guard** uses the game's own motion vectors and depth to fix what the generator gets wrong: the character's head and hair, subtitles copied by the generator, the dark band at the screen edge, and text that smears when it moves.
+
+## What's new in v2.0
+
+LPZ 2.0 adds **XRS**, our own frame generation engine, and **XRS Sync**, which removes the frame of input lag that frame generation usually adds.
+
+Replace the elf. On first launch your settings move to the **Recommended** preset once. FOV, engine and the menu shortcut are kept. Share codes from 1.x no longer work: make a new one in the Share tab.
+
+1. **XRS (Beta).** Our own engine, the new default. It has its own handling for car shadows, the character, the HUD and the map. It is in beta: some scenes can still show small glitches.
+2. **XRS Sync.** The generated frame is built right after the next real frame arrives, so frame generation adds no frame of delay. It works with XRS, Lossless and MihawkGen.
+3. **New menu,** with Frame gen, Advanced, Patches, Game load, Interface and Share tabs. Settings can be shared as a code.
+4. **Presets:** Recommended (default), Performance (lighter) and Quality (cleaner image, heavier).
+5. **Game load tab.** Optional cuts that make the game itself lighter, for steadier 60 in busy streets: *Lighter ray tracing*, *Lighter reflections*, *Lighter RT shadows*, *Lighter graphics* and *Draw distance* (100, 90, 80 or 70%). Each one is its own switch and applies after a game restart. Recommended and Performance turn them on; Quality keeps the game's own look.
+6. **Steadier frame pacing.** *Frame pacing: Steady* (on by default) evens out when each game frame is delivered.
+7. **Cutscenes, map, menus and world icons at 60.** Camera cuts in cutscenes no longer blend the two shots.
+8. **Car shadows** follow the cars and flicker much less.
+9. **Dynamic resolution** (optional, off by default): steps down while the GPU is overloaded. Each step can be felt as a small hitch.
+10. **One file to report problems:** `/data/lpz/logs/LPZ_report.txt` has everything needed to look into an issue.
+11. **Lossless in HDR, with the full Guard.** Lossless now uses a clean copy of the game's motion vectors in HDR, as XRS does: no more noise during fast camera turns.
 
 ## What's new in v1.3.6
 
@@ -171,11 +190,11 @@ When frame generation starts you will see *"60 FPS on. Menu: hold L1+R1+Right (o
 
 LPZ does not need any other FPS unlocker. When the game starts, it applies only what frame generation needs:
 
-- **internal resolution of 60%** (2304x1296 on a 4K output), or 50% if you pick it in the menu. At 1440p and 1080p output the game renders at the same size or less (see *Output resolution*);
+- **a lower internal resolution** (55% of the 4K output in the Recommended preset; you can change it in the menu). At 1440p and 1080p output the game renders at the same size or less (see *Output resolution*);
 - **motion blur off** (the game's own blur smears the generated frames);
 - fixes for the **error when closing the game** (CE-108255-1) and for **weather variation**;
-- **lighter shadows and fog** (*Lighter graphics*, on by default) for GPU headroom. Turn it off in *More settings* if you prefer the game's own, or if another patch sets them;
-- **no vignette** (the dark screen edges when driving or aiming). Turn *Vignette* back on in *More settings* if you want it.
+- **lighter shadows and fog** (*Lighter graphics*), **lighter ray tracing** (with lighter reflections and RT shadows) and a **shorter draw distance** (70%) for headroom. The Quality preset leaves them off. You can also turn them off one by one in the *Game load* tab if you prefer the game's own, or if another patch sets them;
+- **no vignette** (the dark screen edges when driving or aiming). Turn *Vignette* back on in the *Patches* tab if you want it.
 
 Each change is written only if the game code matches the expected bytes, so a different game version is left untouched. **Do not run another FPS unlocker or another patch that changes resolution, FPS or motion blur together with LPZ**: LPZ puts its values back while you play and tells you once.
 
@@ -192,38 +211,36 @@ Frame generation keeps running while the menu is open.
 
 **Menu in the browser:** open `http://<PS5 IP>:7979` on a phone or PC on the same network. Same options as the in-game menu; changes apply right away while you play.
 
-### Generator and preset
+### Engine and preset
 
-| Generator | |
+| Frame gen | |
 | --- | --- |
-| **MihawkGen** *(default)* | Built in. Works on every console. |
-| **Lossless** | Lighter on the GPU and the smoothest in fast motion. Only available after you install your `lossless.pack` (see below); until then it is shown in grey. |
+| **XRS (Beta)** *(default)* | Our own engine. No added lag with XRS Sync. Some scenes can still show small glitches. |
+| **Lossless** | Very smooth in fast motion. Only available after you install your `lossless.pack` (see below). |
+| **MihawkGen** | Built in. Works on every console. |
+
+**XRS Sync** removes the frame of lag that frame generation adds, on every engine. Off: about one frame more lag.
 
 | Preset | What it does |
 | --- | --- |
-| **Performance** *(default)* | The generator plus the character and subtitle fixes. Lightest. Recommended for most players. |
-| **Balanced** | Every image fix (edges, moving text, the rest of the screen). Best image, about 2-3 ms more GPU time. |
-| **Custom** | Your own mix of *Image fixes* in *More settings*. Changing it on Balanced or Performance switches to Custom. |
+| **Recommended** *(default)* | The setup we tested the most: 55% render resolution, all *Game load* cuts on. |
+| **Performance** | Lighter, for heavy scenes: 50% render resolution, all *Game load* cuts on. |
+| **Quality** | Cleaner image, heavier: 60% render resolution, the game's own graphics. |
 
-Changing the generator applies when the menu closes (a notification shows while it switches). Presets apply immediately.
+Changing any advanced option switches the preset to *Custom*.
 
-### More settings
+### Tabs
 
-| Option | Notes |
+| Tab | What is there |
 | --- | --- |
-| Image fixes | *Full* (every image fix, as in Balanced) or *Light* (character and subtitle fixes, as in Performance). |
-| Sharpness | Sharpening of the final image (4 is the default). |
-| Render resolution | **60%** (recommended) or **50%**. 50% is unstable and shows visual glitches. Applies the next time the game starts. |
-| Output resolution | **4K** (default), **1440p**, **1080p** or **Auto** (the PS5's video output). 1440p and 1080p are beta: the in-game phone and the map are not scaled right yet. At 1440p the game renders at the same size as 4K at 60% (2304x1296); at 1080p, at 1920x1080. Applies the next time the game starts. |
-| Input lag | *Lower lag* (default, frame queue of 2) or *Smoother* (3: steadier pacing, a little more delay). |
-| FPS counter | Shows the frame rate in the corner: the frame rate on screen in large type, the game's own below. |
-| Lighter graphics | Lighter shadows and fog (on by default). Applies the next time the game starts. |
-| Vignette | The game's dark screen edges (off by default). Applies the next time the game starts. |
-| Built-in weather fix | On by default. Turn it off to use VI-Patch's weather fix instead. Applies the next time the game starts. |
-| Menu shortcut | Change the button combination. |
-| Report a problem | Sends the LPZ log to the developer. Only use it if something went wrong. |
+| Frame gen | Engine, XRS Sync, preset, render resolution, dynamic resolution, sharpness. |
+| Advanced | Fine tuning of frame pacing, motion, shadows, the character and the HUD. |
+| Patches | Field of view, vignette and the weather fix. |
+| Game load | *Lighter ray tracing*, *Lighter reflections*, *Lighter RT shadows*, *Lighter graphics* and *Draw distance*. They change how the game looks to make it lighter, and apply after a game restart. |
+| Interface | FPS counter, XRS loading screen, menu shortcut. |
+| Share | Your settings as a code, and how to load one. |
 
-The *Report a problem* line shows **your ID** (6 letters and numbers). It is random, created once on your console, and not linked to your account.
+**Your ID** (6 letters and numbers, in the Share tab) is random, created once on your console, and not linked to your account.
 
 ## Lossless generator (optional)
 
@@ -236,7 +253,7 @@ Lossless Scaling is a paid app by THS. **LPZ does not include any of it.** If yo
 3. Drop `Lossless.dll` on the page. It extracts the shaders and compiles them for the PS5 GPU, **all inside your browser**: the file is not uploaded anywhere. It takes about 20 seconds.
 4. Click **Download lossless.pack**.
 5. With the game closed, copy it to the PS5 by FTP: **`/data/lpz/lossless.pack`**.
-6. Start the game, open the menu and switch **Generator** to **Lossless**.
+6. Start the game, open the menu and switch the engine to **Lossless** in the *Frame gen* tab.
 
 The pack is made for your copy and for this version of LPZ. **Do not share it.** After updating LPZ, if Lossless turns grey again, build the pack again with the builder from the same release. The page needs an internet connection the first time it opens (to load its Python runtime); your file still stays on your computer.
 
@@ -244,22 +261,25 @@ The pack is made for your copy and for this version of LPZ. **Do not share it.**
 
 Nothing to set up: if HDR is on in the PS5 settings, LPZ just works in HDR (10-bit, the same picture the game outputs).
 
-- In HDR the game does not provide its motion vectors, so only the **Performance** preset is available: the character and subtitle fixes. In HDR the character fix keeps her animation at 30 while the scenery runs at 60.
+- XRS and Lossless use the game's motion vectors in HDR too. MihawkGen runs without them in HDR.
 - Turning HDR on while the game is already running does not give real HDR: the console only converts the picture.
 
 ## Known issues
 
 - **The menu does not open** for some players (remapped controller buttons, some firmwares). Try **L3 + R3 + Right**, or use the browser menu at `http://<PS5 IP>:7979`.
 - **Other game patches:** since v1.3.2 LPZ works together with VI-Patch and the translation patches. Patches that change resolution, FPS or motion blur can still conflict: turn those options off in the other patch (VI-Patch keeps its settings in `/data/vi-patch/vipatch.txt`, even when it is not running). If a VI-Patch option needs the same memory, LPZ stays off and tells you which option to turn off.
-- **50% resolution** shows visual glitches.
+- **Heavy scenes** (busy streets, some races) can still stutter. The game already uses almost all of the GPU there, and frame generation adds to it. Stay on **Recommended (55%)**: 60% (Quality) stutters more in these places. The *Game load* tab helps.
+- **The first start takes longer.** LPZ has to learn where the game keeps its images, so 60 FPS can take a minute or more to begin. Keep playing with the LPZ menu closed; the next starts are faster. The same happens the first time you use HDR or another resolution.
+- **Button prompts in the world** (the button plus its text on a door or a fridge) still move at 30 FPS, so they can look like they shake while the camera turns.
+- **XRS is in beta.** Fast camera turns, hair and crossing cars can show small glitches.
 - **MihawkGen and the big map:** the map can look rough while it scrolls (its motion estimation misses there). Lossless handles it.
 - **Hair** can still look a little soft in motion; the game gives no motion vectors for it.
 - Firmware 9.60: generated frames may never reach the screen (not fixed yet).
-- **1440p and 1080p output are beta.** The in-game phone screen fills only part of the phone, 3D prompts are out of place, and the map pointer is off center. Keep *Output resolution* on 4K (the default) for now: the PS5 scales it to your screen.
+- **1440p and 1080p output are beta.** XRS needs 4K output. The in-game phone screen fills only part of the phone, 3D prompts are out of place, and the map pointer is off center. Keep *Output resolution* on 4K (the default) for now: the PS5 scales it to your screen.
 
 ## Reporting a problem
 
-- In the game: **menu > More settings > Report a problem**. It sends the LPZ log (no personal data) and shows your ID. Tell the ID to the developer when you get in touch.
+- Send the file `/data/lpz/logs/LPZ_report.txt` (no personal data) together with **your ID**, shown in **menu > Share > Your ID**.
 - On GitHub: fill a [test report](https://github.com/Lilpez/LPZ-Framegen/issues/new?template=test-report.yml).
 
 Settings are saved in `/data/lpz/config.txt`. Logs are in `/data/lpz/*.txt`.
@@ -301,6 +321,9 @@ Settings are saved in `/data/lpz/config.txt`. Logs are in `/data/lpz/*.txt`.
 | Firmware 9.60 | Investigating |
 
 ## Changelog
+
+**v2.0**
+- See [What's new in v2.0](#whats-new-in-v20).
 
 **v1.3.6**
 - See [What's new in v1.3.6](#whats-new-in-v136).
@@ -348,6 +371,7 @@ Remove LPZ Framegen from PS5 Payload Manager and delete the `/data/lpz/` folder.
 
 - `source/mihawk`: the injector (`main.c`, menu, GPU command lists), the in-game blob, and the MihawkGen shaders and network.
 - `source/vg`: Guard, the block mask, the motion blur and the game-vector shaders (`*.comp`; compiled binaries in `vg/out`).
+- `source/xrs`: the XRS engine (shaders and the scripts that build its GPU passes).
 - `source/lsfg`: builds the GPU sequence. MihawkGen: `LSFG_MIHAWK=1 LSFG_NAME=MG python mklsfg.py`. The Lossless pack: `LSFG_PSBC=1 LSFG_GUARD=1 LSFG_PACK=1` (what the builder runs).
 - `source/boot3`: prepares the game at launch (third display buffer and memory, resolution, graphics, close and weather fixes).
 - `source/auto`: the resident launcher. It embeds the other two payloads: build boot3 and the injector first, then the launcher with `-DBOOT3_ELF=<path> -DMIHAWK_ELF=<path>`.
@@ -364,6 +388,10 @@ Shaders are compiled for gfx1030 with Mesa RADV. The payloads build with the [ps
 - **[opengnm-psbc](https://github.com/PS4-OpenGNM/opengnm-psbc)** (MIT), built on **Mesa** (MIT), with the PS5 patch from **ps5-opengl** (GPL-3.0); **[Pyodide](https://pyodide.org)** (MPL-2.0) runs the builder's Python in the browser.
 - The menu uses the **Inter** font (SIL Open Font License 1.1; see `third_party/Inter-LICENSE.txt`).
 - **Kuri - LPZ** ([github.com/kuribox/LPZ-kuri](https://github.com/kuribox/LPZ-kuri), GPL-3.0): placing LPZ's code at the end of the game's `.eh_frame` and the VI-Patch option checks, so both run together (v1.3.2).
+- **[ViceTuner](https://github.com/HSgod/ViceTuner)** (GPL-3.0): the draw distance patch and part of the graphics patches come from its published patch data (v2.0).
+- **[amalgam](https://github.com/amithm3/amalgam)** (GPL-3.0): the lighter ray tracing patch (v2.0).
+- **OverkillLabs3** (VI-Patch), as published in **ps5-vicefx** and **ps5-mvfg**: the research behind the dark edges fix (v2.0).
+- **ps5-vicefx** and **ps5-mvfg**: facts about the game's upscaler used for XRS. No code copied (v2.0).
 - **gk-lzp-lsfg** ([github.com/gangouskhan/gk-lzp-lsfg](https://github.com/gangouskhan/gk-lzp-lsfg), GPL-3.0): HDR ideas (third buffer memory type, waiting for the display to settle) (v1.3.2).
 - **thegl0w** ([github.com/thegl0w](https://github.com/thegl0w)): the 1440p output port (true-1440p branch) and the texture scan fix (v1.3.4).
 - **Doru** ([dorupopacaliman](https://github.com/dorupopacaliman)): firmware 10.20 notifications and the rest mode loop fix (#87, v1.3.4).

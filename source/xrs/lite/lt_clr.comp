@@ -1,0 +1,17 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "lt_common.glsl"
+// XRS Lite: clears the splat Z buffer (middle + N) and the two vector images (VM, VN) of the Q grid. 120x68 groups.
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 0) writeonly buffer ZB { uint z[]; } zb;
+layout(binding = 1, rg16f) uniform writeonly image2D vm;
+layout(binding = 2, rg16f) uniform writeonly image2D vn;
+layout(std430, binding = 3) readonly buffer UIB { uint w[]; } ui;
+void main() {
+	ivec2 q = ivec2(gl_GlobalInvocationID.xy); if (q.x >= QS.x || q.y >= QS.y) return;
+	LT_GATE(ui);
+	int i = q.y * QS.x + q.x; zb.z[i] = 0u; zb.z[NQP + i] = 0u;
+	imageStore(vm, q, vec4(0.0)); imageStore(vn, q, vec4(0.0));
+}

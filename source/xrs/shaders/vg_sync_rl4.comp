@@ -1,0 +1,29 @@
+// XRS Sync - shadow light, step 1: 4x4 average luma of the 4K frames, 960x540.
+// r = prev frame (N), g = cur frame (N+1), b = generated frame; 10 bits each, packed in rgba8.
+// In: prev/cur/generated frames, UI. Out: rgba8 960x540 (packed).
+// Copyright (C) 2026 LPZ
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+layout(binding = 0) uniform sampler samp;
+layout(binding = 1) uniform texture2D prevt;   // previous frame (N)
+layout(binding = 2) uniform texture2D curt;   // current frame (N+1)
+layout(binding = 3) uniform texture2D gent;   // generated frame
+layout(std430, binding = 4) readonly buffer UIB { uint w[]; } ui;
+layout(binding = 5, rgba8) uniform writeonly image2D outl;   // 3 x 10 bits
+vec4 pk3(vec3 v) { uvec3 q = uvec3(round(clamp(v, 0.0, 1.0) * 1023.0)); return unpackUnorm4x8(q.x | (q.y << 10) | (q.z << 20)); }
+const vec2 OS = vec2(OUT_W, OUT_H);
+float lm(texture2D t, vec2 b) {
+	vec3 a = textureLod(sampler2D(t, samp), (b + vec2(1.0, 1.0)) / OS, 0.0).rgb + textureLod(sampler2D(t, samp), (b + vec2(3.0, 1.0)) / OS, 0.0).rgb
+		+ textureLod(sampler2D(t, samp), (b + vec2(1.0, 3.0)) / OS, 0.0).rgb + textureLod(sampler2D(t, samp), (b + vec2(3.0, 3.0)) / OS, 0.0).rgb;
+	return dot(a * 0.25, vec3(0.299, 0.587, 0.114));
+}
+void main() {
+	if ((ui.w[11] & 1u) != 0u) return;   // light mode: shadow passes off
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	if (p.x >= OQ4W + min(pc.EW, 0) || p.y >= OQ4H) return;
+	if (ui.w[408] == 0u || ui.w[407] != 4u) return;
+	vec2 b = vec2(p * 4);
+	imageStore(outl, p, pk3(vec3(lm(prevt, b), lm(curt, b), lm(gent, b))));
+}
